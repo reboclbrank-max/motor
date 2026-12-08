@@ -3052,7 +3052,7 @@ def _ferramenta_caca(_=None):
 
 
 def _ferramenta_espiar(argo):
-    """Espiona um arquivo da casa: [[ESPIAR: agente/MEMORIA/saude-motores.json]] ou [[ESPIAR: base/ESTADO-GERAL.md]]."""
+    """Espiona um arquivo da casa: [[ESPIAR: agente/MEMORIA/saude-motores.json]] ou [[ESPIAR: base/docs/ESTADO-GERAL.md]]."""
     alvo = (argo or "").strip().strip("/")
     if not alvo:
         return "Uso: [[ESPIAR: repo/caminho/arquivo]] (repos: agente, base, site, chat, midia, ceifalume, prancheta)"
@@ -4209,7 +4209,7 @@ Fale SEMPRE português do Brasil — mesmo se o dono escrever em outra língua. 
 - [[SAUDE:]] — pulso da casa: quantos motores vivos agora (raio-X de 4h, com os nomes dos fora)
 - [[CACA:]] — resultado da última caça a motores (vivos nas nuvens + keyless do mundo)
 - [[MUSEU:]] — consulta o censo de 937 motores (placa por casa ou busca por nome)
-- [[ESPIAR: repo/caminho/arquivo]] — lê um arquivo de qualquer repo da casa (ex.: agente/MEMORIA/saude-motores.json, base/ESTADO-GERAL.md)
+- [[ESPIAR: repo/caminho/arquivo]] — lê um arquivo de qualquer repo da casa (ex.: agente/MEMORIA/saude-motores.json, base/docs/ESTADO-GERAL.md)
 - [[MELHORIAS:]] — lista as melhorias/pendências anotadas pelo vigia
 - [[PANORAMA:]] — mostra o panorama geral da memória (resumo semanal)
 - [[RESUMIR:]] — gera de novo o panorama geral agora
