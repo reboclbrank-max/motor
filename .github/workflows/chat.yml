@@ -96,6 +96,7 @@ jobs:
           python3 rodar-contratos-offline.py teste-retomada-origem.py
           python3 rodar-contratos-offline.py teste-sincronizacao-versao.py
           python3 rodar-contratos-offline.py teste-contexto-pedido.py
+          python3 rodar-contratos-offline.py teste-contexto-vivo.py
           python3 rodar-contratos-offline.py teste-ensaio-isolado.py
           python3 rodar-contratos-offline.py teste-cache-operacional.py
           python3 rodar-contratos-offline.py teste-pedido-atual.py
