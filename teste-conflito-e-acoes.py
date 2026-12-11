@@ -65,8 +65,8 @@ class VerdadeSobreAcoes(unittest.TestCase):
     def test_arquivo_sem_ferramenta_nao_pode_ser_afirmado(self):
         texto, avisos = C.verificar_acoes("Criei o arquivo resumo.md com o resumo do mês.", [])
         self.assertNotIn("Criei", texto)
-        self.assertIn("não foi executada", texto.lower())
-        self.assertIn("desconhecido", texto.lower())
+        self.assertIn("nenhuma ferramenta foi chamada", texto)
+        self.assertIn("não executei", texto)
         self.assertTrue(avisos)
 
     def test_publicacao_e_senha_tambem_exigem_prova(self):
@@ -74,7 +74,7 @@ class VerdadeSobreAcoes(unittest.TestCase):
                       "Troquei a senha do painel da loja.",
                       "Apaguei o arquivo antigo e atualizei o site."]:
             texto, avisos = C.verificar_acoes(frase, [])
-            self.assertIn("não foi executada", texto.lower(), frase)
+            self.assertIn("nenhuma ferramenta foi chamada", texto, frase)
             self.assertTrue(avisos, frase)
 
     def test_frase_negativa_fica(self):
@@ -91,14 +91,14 @@ class VerdadeSobreAcoes(unittest.TestCase):
         provas = [{"ferramenta": "TRABALHO", "argumento": "registrar_etapa",
                    "resultado": "✅ resultado salvo em outro.md (sha abc123)"}]
         texto, avisos = C.verificar_acoes("Criei o arquivo resumo.md.", provas)
-        self.assertIn("não foi executada", texto.lower())
+        self.assertIn("nenhuma ferramenta foi chamada", texto)
         self.assertTrue(avisos)
 
     def test_prova_sem_marca_de_sucesso_nao_vale(self):
         provas = [{"ferramenta": "PUBLICAR", "argumento": "publicar post",
                    "resultado": "❌ falhou: 403 no canal"}]
         texto, avisos = C.verificar_acoes("Publiquei o post no site.", provas)
-        self.assertIn("não foi executada", texto.lower())
+        self.assertIn("falhou", texto.lower())
         self.assertTrue(avisos)
 
     def test_evidencias_sao_por_turno(self):

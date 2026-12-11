@@ -3968,60 +3968,175 @@ RE_VERBO_ACAO = re.compile(
     r"|arquivo criado|senha trocada|j[áa] (terminei|publiquei|salvei|criei)"
     r"|(está|esta) (dispon[íi]vel|pronto|publicad|no ar))")
 RE_ALVO_LINHA = re.compile(r"([\w./-]+\.(?:md|txt|pdf|csv|json|png|jpe?g|yml|py))", re.I)
-MARCA_SUCESSO = re.compile(r"(✅|\bok\b|sucesso|criado|salvo|publicado|entregue|registrad|"
-                           r"conclu[íi]d|sha|commit|http)", re.I)
-AVISO_ACAO_SEM_PROVA = ("⚠️ Nenhuma ferramenta devolveu resultado nesta mensagem: a ação abaixo "
-                        "**não foi executada** por mim (resultado **desconhecido**).")
+
+# ── que ferramenta pode CONFIRMAR cada tipo de ação ─────────────────────────────
+# Ler documento NUNCA confirma escrita: um arquivo da memória que diz "✅ criado com sucesso" é
+# TEXTO, não resultado de ferramenta. Foi o primeiro furo que este contrato tinha de fechar.
+FERRAMENTAS_QUE_CONFIRMAM = {
+    "arquivo": {"TRABALHO", "ANOTAR", "LEMBRAR", "APRENDER"},
+    "publicacao": {"PUBLICAR"},
+    "senha": set(),          # não existe ferramenta de senha no chat: nunca confirma
+    "generico": {"TRABALHO", "PUBLICAR", "ANOTAR", "LEMBRAR", "APRENDER", "AVISAR", "LEMBRETE",
+                 "EMAIL", "VIGIAR", "PLANTAR", "TESTAR", "ACOES", "DIAGNOSTICAR"},
+}
+RE_CLASSE_ACAO = (
+    ("senha", re.compile(r"\bsenha\b", re.I)),
+    ("publicacao", re.compile(r"(?i)(publiquei|publicad|postei|divulguei|lancei|no ar|subi o site|"
+                              r"atualizei o site)")),
+    ("arquivo", re.compile(r"(?i)(arquivo|criei|salvei|gravei|gerei|escrevi|\.(md|txt|pdf|csv|"
+                           r"json|png|jpe?g|yml|py)\b)")),
+)
+
+# Falha tem marca explícita. "desconhecido/parcial" NÃO é falha: é o terceiro estado — e tratar
+# um como o outro diria ao dono que algo "falhou" quando ninguém sabe o que aconteceu.
+MARCA_FALHA = re.compile(r"(❌|\bfalh|\berro\b|não consegui|nao consegui|negad|recusad|"
+                         r"timeout|excedeu|expirad|não autorizad|nao autorizad|bloquead|"
+                         r"indispon[íi]vel)", re.I)
+MARCA_ESTADO = re.compile(r"(✅|\bok\b|sucesso|criad|salv|publicad|entregue|registrad|"
+                          r"conclu[íi]d|gravad|anotad)", re.I)
+PALAVRAS_VAZIAS_ACAO = {"para", "pelo", "pela", "esta", "este", "isso", "aqui", "agora", "tudo",
+                        "pode", "como", "mais", "com", "sem", "dos", "das", "que", "uma", "foi",
+                        "the", "arquivo", "senha", "publicar", "publicado", "criei", "criado"}
 
 
-def _prova_para(frase, provas):
-    """Verdadeiro quando ALGUMA prova do turno sustenta esta frase."""
+def _classificar_resultado(resultado):
+    """Estado do resultado de uma ferramenta: confirmada · falhou · desconhecida."""
+    texto = str(resultado or "")
+    if MARCA_FALHA.search(texto):
+        return "falhou"
+    if MARCA_ESTADO.search(texto):
+        return "confirmada"
+    return "desconhecida"
+
+
+def _classes_da_frase(frase):
+    return [nome for nome, regex in RE_CLASSE_ACAO if regex.search(frase or "")] or ["generico"]
+
+
+def _casa_com_a_frase(frase, prova):
+    """A prova é DESTA ação e DESTE alvo?
+
+    Três caminhos, do mais forte para o mais fraco:
+      1. o nome do arquivo aparece no resultado ou no pedido da ferramenta → é o mesmo alvo;
+      2. o resultado fala de OUTRO arquivo → não é prova desta frase (alvo diferente);
+      3. sem nome, o PEDIDO da ferramenta (argumento) tem de citar o assunto da frase — é o que
+         a ferramenta foi mandada fazer — ou o resultado tem de casar em duas palavras.
+    Comparar só o resultado deixava a ação chamada com resultado ambíguo parecendo "nunca chamada".
+    """
+    argumento = str(prova.get("argumento", "")).lower()
+    resultado = str(prova.get("resultado", "")).lower()
+    texto = argumento + " " + resultado
     alvo = RE_ALVO_LINHA.search(frase or "")
-    assunto = (alvo.group(1).lower() if alvo else "")
-    for prova in provas or []:
-        texto = (str(prova.get("resultado", "")) + " " + str(prova.get("argumento", ""))).lower()
-        if not MARCA_SUCESSO.search(texto):
-            continue                      # resultado sem marca de sucesso não confirma nada
-        if alvo and assunto not in texto:
-            continue                      # fala de outro arquivo: não é prova desta frase
-        if not alvo:
-            pedacos = [p for p in re.findall(r"[a-zà-ú]{4,}", (frase or "").lower())
-                       if p not in ("para", "pelo", "pela", "esta", "este", "aqui", "agora",
-                                    "tudo", "pode", "como", "mais")]
-            if pedacos and not any(p[:5] in texto for p in pedacos):
-                continue                  # nada da frase aparece no resultado: não é prova
+    if alvo:
+        nome = os.path.basename(alvo.group(1).lower())
+        if nome in texto:
+            return True
+        outro = RE_ALVO_LINHA.search(texto)
+        if outro and os.path.basename(outro.group(1).lower()) != nome:
+            return False
+    palavras = {p for p in re.findall(r"[a-zà-ú]{4,}", (frase or "").lower())
+                if p not in PALAVRAS_VAZIAS_ACAO}
+    if any(p[:5] in argumento for p in palavras if len(p) >= 5):
         return True
-    return False
+    return len([p for p in palavras if p[:5] in resultado]) >= 2
+
+
+def status_da_acao(frase, provas=None, classe=None):
+    """Estado de UMA afirmação: confirmada · falhou · desconhecida · nao_chamada.
+
+    A decisão olha só o que a FERRAMENTA devolveu neste turno, para esta ação e este alvo:
+      · ferramenta de leitura não confirma escrita;
+      · prova de outro alvo não serve;
+      · resultado com marca de falha é falha; sem marca de sucesso é DESCONHECIDO.
+    """
+    classes = [classe] if classe else _classes_da_frase(frase)
+    candidatas = []
+    for prova in provas or []:
+        ferramenta = str(prova.get("ferramenta", "")).upper()
+        # A ferramenta tem de ser a DA AÇÃO avaliada: prova de arquivo não confirma publicação.
+        if not any(ferramenta in FERRAMENTAS_QUE_CONFIRMAM.get(c, set()) for c in classes):
+            continue
+        if _casa_com_a_frase(frase, prova):
+            candidatas.append(prova)
+    if not candidatas:
+        return "nao_chamada", None
+    for prova in candidatas:
+        if _classificar_resultado(prova.get("resultado")) == "confirmada":
+            return "confirmada", prova
+    for prova in candidatas:
+        if _classificar_resultado(prova.get("resultado")) == "falhou":
+            return "falhou", prova
+    return "desconhecida", candidatas[0]
+
+
+FRASES_STATUS = {
+    "nao_chamada": ("⚠️ {acao}: **nenhuma ferramenta foi chamada** para isso nesta mensagem — "
+                    "não executei, e não sei se algo fora do chat fez. Não reenviei nada."),
+    "desconhecida": ("⚠️ {acao}: a ferramenta **foi chamada**, mas o resultado não confirmou — "
+                     "resultado **desconhecido**. Não reenviei nada; se precisar, peça de novo."),
+    "falhou": ("⚠️ {acao}: a ferramenta **foi chamada e falhou** — não foi concluído. "
+               "Não reenviei nada automaticamente."),
+}
 
 
 def verificar_acoes(texto, provas=None):
-    """Só deixa passar afirmação de execução que tenha resultado de ferramenta por trás.
+    """Só deixa passar afirmação de execução confirmada pelo resultado da ferramenta do turno.
 
-    Não é filtro de frase: a decisão é `_prova_para` — o RESULTADO do turno tem de casar com a
-    frase (alvo do arquivo, ou assunto). Sem resultado, a frase sai e o dono recebe o aviso de que
-    nada foi executado. Devolve (texto, avisos).
+    Não é filtro de frase: cada FRASE é quebrada em cláusulas ("… e …"), e cada cláusula é
+    avaliada com `status_da_acao` — que olha o resultado da ferramenta certa, para aquela ação e
+    aquele alvo. Quatro desfechos, e o texto final diz qual aconteceu, inclusive quando a
+    ferramenta FOI chamada e o resultado é desconhecido (ausência de prova não é prova de não
+    execução). Nada aqui executa, reenvia ou tenta de novo: é leitura das provas que já existem.
+    Devolve (texto, avisos).
     """
     texto = str(texto or "")
     try:
         if not texto.strip():
             return texto, []
-        mantidas, barradas = [], []
+        mantidas, notas, avisos = [], [], []
+
+        def anotar(classe, estado, prova):
+            acao = "ação" if classe == "generico" else classe
+            if estado == "confirmada":
+                linha = (f"✅ {acao}: confirmado pelo resultado da ferramenta desta mensagem"
+                         + (f" ({prova.get('ferramenta')})." if prova else "."))
+            else:
+                linha = FRASES_STATUS.get(estado, FRASES_STATUS["desconhecida"]).format(acao=acao)
+                if estado == "falhou" and prova:
+                    motivo = re.sub(r"\s+", " ", str(prova.get("resultado", "")))[:90]
+                    linha += f" Motivo: “{motivo}”."
+                avisos.append(f"{classe}:{estado}")
+            if linha not in notas:
+                notas.append(linha)
+
         for frase in re.split(r"(?<=[.!?])\s+|\n+", texto):
             if not frase.strip():
                 continue
-            if RE_VERBO_ACAO.search(frase) and not _prova_para(frase, provas):
-                negada = re.search(r"(?i)\b(não|nao|nunca|jamais)\b", frase[:35])
-                if negada:
-                    mantidas.append(frase.strip())     # "não executei" é a verdade: fica
-                    continue
-                barradas.append(frase.strip()[:120])
+            if not RE_VERBO_ACAO.search(frase):
+                mantidas.append(frase.strip())
                 continue
-            mantidas.append(frase.strip())
-        if not barradas:
-            return texto, []
-        corpo = " ".join(mantidas).strip()
-        saida = AVISO_ACAO_SEM_PROVA + ("\n\n" + corpo if corpo else "")
-        return saida, ["afirmação sem prova de ferramenta: " + b[:60] for b in barradas]
+            if re.search(r"(?i)\b(não|nao|nunca|jamais)\b", frase[:35]):
+                mantidas.append(frase.strip())     # "não executei" é a verdade: fica
+                continue
+            # Cláusulas: "criei X e publiquei Y" são duas ações, com provas possivelmente distintas.
+            partes = [p.strip() for p in re.split(r"(?i)\s+e\s+|;\s+", frase) if p.strip()]
+            mantidas_aqui, tudo_certo = [], True
+            for parte in partes:
+                estados = [(c, status_da_acao(parte, provas, c)) for c in _classes_da_frase(parte)]
+                if estados and all(estado == "confirmada" for _c, (estado, _p) in estados):
+                    mantidas_aqui.append(parte)
+                else:
+                    tudo_certo = False
+                    for classe, (estado, prova) in estados:
+                        anotar(classe, estado, prova)
+            if tudo_certo:
+                mantidas.append(frase.strip())     # tudo confirmado: a frase original fica
+            elif mantidas_aqui:
+                mantidas.append(" e ".join(mantidas_aqui).rstrip(".") + ".")
+        if notas:
+            corpo = " ".join(mantidas).strip()
+            return ("\n".join(notas) + ("\n\n" + corpo if corpo else "")), avisos
+        return texto, []
     except Exception:
         return texto, []
 
