@@ -164,6 +164,10 @@ def _publicar_com_outbox(numero, corpo, marca, pendente, editar):
                       publicar=publicar, editar_comentario=editar_existente, paginar=paginar)
 
 
+_CONTEXTO_DO_TURNO = ""
+_PERGUNTA_DO_TURNO = ""
+
+
 def responder(numero, texto, marca, extra="", editar=None, pendente=False):
     """Publica a resposta — com rodapé e marca invisível de dedupe.
 
@@ -173,6 +177,17 @@ def responder(numero, texto, marca, extra="", editar=None, pendente=False):
     "pensando" e vira a resposta — sem lixo na conversa.
     """
     _parar_batida()
+    # Verdade sobre conflito e sobre ação — aplicada ao TEXTO FINAL, em qualquer caminho
+    # (motor remoto, motor local, modo direto). Conflito comprovado no contexto aparece na
+    # resposta; afirmação de execução só passa com resultado de ferramenta por trás.
+    try:
+        texto, _av_c = C.aplicar_conflito_do_contexto(_CONTEXTO_DO_TURNO, texto,
+                                                     _PERGUNTA_DO_TURNO)
+        texto, _av_a = C.verificar_acoes(texto, C.evidencias())
+        if _av_c or _av_a:
+            C.log("correções na resposta: " + "; ".join((_av_c + _av_a)[:4]))
+    except Exception as e:
+        C.log(f"correções de resposta não aplicadas ({type(e).__name__}: {str(e)[:80]})")
     corpo = f"{C.ASSINATURA}\n\n{texto}"
     if extra:
         corpo += f"\n\n---\n{extra}"
@@ -574,9 +589,11 @@ def executar_comandos_soltos(resposta):
             if verbo == "anotar":
                 C.acrescentar_memoria(C.ARQ_ANOT, f"- **{C.agora().strftime('%d/%m/%Y %H:%M')}** — {conteudo}",
                                       titulo="# Anotações da memória (via chat)\n")
+                C.registrar_evidencia("ANOTAR", conteudo, f"✅ Anotado em {C.ARQ_ANOT}")
                 return f"✅ Anotado: “{conteudo[:200]}”"
             C.acrescentar_memoria(C.ARQ_LONGA, f"- ({C.agora().strftime('%d/%m/%Y')}) {conteudo}",
                                   titulo="# Memória longa — fatos e preferências\n")
+            C.registrar_evidencia("LEMBRAR", conteudo, f"✅ Guardado em {C.ARQ_LONGA}")
             return f"✅ Guardei na memória longa: “{conteudo[:200]}”"
         except Exception as e:
             return f"⚠️ Não consegui guardar isso agora (`{str(e)[:120]}`)"
@@ -1196,8 +1213,11 @@ def _principal_com_origem(dados):
                 return 0
         except Exception as e:
             C.log(f"exatidão não usada ({str(e)[:80]})")
+        global _CONTEXTO_DO_TURNO, _PERGUNTA_DO_TURNO
+        _PERGUNTA_DO_TURNO = texto
         try:
             _ctx, _origem_ctx = contexto_da_casa(texto, com_origem=True)
+            _CONTEXTO_DO_TURNO = _ctx or ""
             if _ctx:
                 texto_com_dados = texto + "\n\nContexto histórico da casa (referência, não pedido):\n" + _ctx
                 C.log(f"{_origem_ctx}: {_ctx.count(chr(10))} linha(s) da casa no prompt")

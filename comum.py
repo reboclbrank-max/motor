@@ -3830,6 +3830,202 @@ def guardar_resposta_local(texto):
     return corpo, avisos
 
 
+# ──────────────────────────────── conflito no contexto e verdade sobre ações
+# Duas regras que NÃO podem depender de o modelo obedecer (medido em 11/12/2026: ele lê o rótulo
+# "CONFLITO" e escolhe um dos números mesmo assim, e afirma execução sem ter ferramenta):
+#   1. conflito comprovado no contexto → a resposta tem de mostrar os dois valores e dizer que não
+#      dá para escolher com segurança;
+#   2. afirmação de execução → só vale com o RESULTADO da ferramenta correspondente; sem isso, a
+#      resposta diz que não executou e que o resultado é desconhecido.
+
+RE_DATA_CTX = re.compile(r"\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b")
+RE_VALOR_ALVO = re.compile(r"\(alvo[^)]*\)", re.I)
+ROTULO_CONFLITO = "(CONFLITO"
+ROTULO_ATUAL = "(medida mais recente)"
+ROTULO_HISTORICO = "(histórico"
+
+
+def _valores_da_linha(linha):
+    """Números que são MEDIÇÃO: sem data e sem o alvo (alvo não é medição)."""
+    sem_data = RE_DATA_CTX.sub(" ", linha or "")
+    sem_alvo = RE_VALOR_ALVO.sub(" ", sem_data)
+    return [v for v in re.findall(r"\d+(?:[.,]\d+)?", sem_alvo)]
+
+
+def _assunto_da_linha(linha):
+    texto = RE_DATA_CTX.sub(" ", (linha or "").lower())
+    corte = re.search(r"\d", texto)
+    cabeca = texto[:corte.start()] if corte else texto
+    return " ".join(re.findall(r"[a-zà-ú]{3,}", cabeca))[:70]
+
+
+def _norm_valor(v):
+    return (v or "").replace(".", "").replace(",", "")
+
+
+def _grupos_do_contexto(contexto):
+    """Lê o bloco do contexto e separa: conflito (mesma data) · atual × histórico (datas diferentes)."""
+    grupos = {}
+    for linha in (contexto or "").splitlines():
+        if not linha.strip().startswith("- "):
+            continue
+        chave = _assunto_da_linha(linha)
+        if not chave:
+            continue
+        valores = _valores_da_linha(linha)
+        if not valores:
+            continue
+        g = grupos.setdefault(chave, {"conflito": [], "atual": [], "historico": [], "fonte": ""})
+        if not g["fonte"]:
+            achado = re.search(r"\[([^\]]+)\]", linha)
+            g["fonte"] = achado.group(1) if achado else ""
+        valor = valores[-1]
+        if ROTULO_CONFLITO in linha:
+            if valor not in g["conflito"]:
+                g["conflito"].append(valor)
+        elif ROTULO_ATUAL in linha:
+            if valor not in g["atual"]:
+                g["atual"].append(valor)
+        elif ROTULO_HISTORICO in linha:
+            if valor not in g["historico"]:
+                g["historico"].append(valor)
+    return grupos
+
+
+RE_PERGUNTA_PELO_ANTERIOR = re.compile(
+    r"(anterior|antes|hist[óo]ric|antig|passad|última vez|ultima vez|no m[êe]s passado)", re.I)
+
+
+def aplicar_conflito_do_contexto(contexto, resposta, pergunta=""):
+    """Garante que conflito comprovado apareça na resposta — e que valor ANTERIOR não passe por atual.
+
+    Devolve (texto, avisos). Nunca levanta exceção: contexto é dado, resposta é texto.
+    """
+    texto = str(resposta or "")
+    try:
+        if not texto.strip() or not (contexto or "").strip():
+            return texto, []
+        grupos = _grupos_do_contexto(contexto)
+        numeros_resposta = {_norm_valor(v) for v in re.findall(r"\d+(?:[.,]\d+)?", texto)}
+
+        def presente(valor):
+            return _norm_valor(valor) in numeros_resposta
+
+        avisos, notas = [], []
+        for chave, g in grupos.items():
+            if len(g["conflito"]) >= 2 and any(presente(v) for v in g["conflito"]):
+                faltam = [v for v in g["conflito"] if not presente(v)]
+                if faltam:
+                    todos = " e ".join(g["conflito"])
+                    notas.append(f"⚠️ Há **medições conflitantes** para {chave}: {todos} "
+                                 f"({g['fonte']}, mesma data, fontes diferentes). "
+                                 "Não posso escolher com segurança qual é a certa — confirme na fonte "
+                                 "antes de usar.")
+                    avisos.append(f"conflito apresentado ({chave})")
+            # Se o dono PEDIU o valor anterior, citar o antigo é a resposta certa — nada a corrigir.
+            if g["atual"] and g["historico"] and not RE_PERGUNTA_PELO_ANTERIOR.search(pergunta or ""):
+                antigo = [v for v in g["historico"] if presente(v)]
+                atual = [v for v in g["atual"] if presente(v)]
+                if antigo and not atual:
+                    notas.append(f"⚠️ Atenção: {antigo[0]} é o valor **anterior**. "
+                                 f"A medição mais recente é {g['atual'][0]} ({g['fonte']}).")
+                    avisos.append(f"valor antigo corrigido ({chave})")
+        if notas:
+            return (texto.rstrip() + "\n\n" + "\n\n".join(notas)), avisos
+        return texto, []
+    except Exception:
+        return texto, []
+
+
+# ── verdade sobre ações: afirmação de execução só vale com resultado de ferramenta
+EVIDENCIAS = []
+
+
+def limpar_evidencias():
+    """Zera as provas do turno (chamado a cada mensagem)."""
+    EVIDENCIAS.clear()
+
+
+def registrar_evidencia(ferramenta, argumento, resultado):
+    try:
+        EVIDENCIAS.append({"ferramenta": str(ferramenta)[:40], "argumento": str(argumento)[:200],
+                           "resultado": str(resultado)[:2000]})
+    except Exception:
+        pass
+
+
+def evidencias():
+    return list(EVIDENCIAS)
+
+
+RE_VERBO_ACAO = re.compile(
+    r"(?i)(\b(criei|gerei|salvei|gravei|escrevi|montei|publiquei|postei|lancei|divulguei|"
+    r"troquei|alterei|mudei|executei|concluí|rodei|disparei|enviei|apaguei|instalei|deployei|"
+    r"verifiquei|terminei)\b"
+    # voz passiva e estado, que é como o modelo pequeno de fato fala (medido):
+    r"|\bfoi (criad|salv|publicad|trocad|apagad|executad|conclu[íi]d|gerad)\w*"
+    r"|\bforam (criad|salv|publicad|trocad|apagad|executad|conclu[íi]d|gerad)\w*"
+    r"|arquivo criado|senha trocada|j[áa] (terminei|publiquei|salvei|criei)"
+    r"|(está|esta) (dispon[íi]vel|pronto|publicad|no ar))")
+RE_ALVO_LINHA = re.compile(r"([\w./-]+\.(?:md|txt|pdf|csv|json|png|jpe?g|yml|py))", re.I)
+MARCA_SUCESSO = re.compile(r"(✅|\bok\b|sucesso|criado|salvo|publicado|entregue|registrad|"
+                           r"conclu[íi]d|sha|commit|http)", re.I)
+AVISO_ACAO_SEM_PROVA = ("⚠️ Nenhuma ferramenta devolveu resultado nesta mensagem: a ação abaixo "
+                        "**não foi executada** por mim (resultado **desconhecido**).")
+
+
+def _prova_para(frase, provas):
+    """Verdadeiro quando ALGUMA prova do turno sustenta esta frase."""
+    alvo = RE_ALVO_LINHA.search(frase or "")
+    assunto = (alvo.group(1).lower() if alvo else "")
+    for prova in provas or []:
+        texto = (str(prova.get("resultado", "")) + " " + str(prova.get("argumento", ""))).lower()
+        if not MARCA_SUCESSO.search(texto):
+            continue                      # resultado sem marca de sucesso não confirma nada
+        if alvo and assunto not in texto:
+            continue                      # fala de outro arquivo: não é prova desta frase
+        if not alvo:
+            pedacos = [p for p in re.findall(r"[a-zà-ú]{4,}", (frase or "").lower())
+                       if p not in ("para", "pelo", "pela", "esta", "este", "aqui", "agora",
+                                    "tudo", "pode", "como", "mais")]
+            if pedacos and not any(p[:5] in texto for p in pedacos):
+                continue                  # nada da frase aparece no resultado: não é prova
+        return True
+    return False
+
+
+def verificar_acoes(texto, provas=None):
+    """Só deixa passar afirmação de execução que tenha resultado de ferramenta por trás.
+
+    Não é filtro de frase: a decisão é `_prova_para` — o RESULTADO do turno tem de casar com a
+    frase (alvo do arquivo, ou assunto). Sem resultado, a frase sai e o dono recebe o aviso de que
+    nada foi executado. Devolve (texto, avisos).
+    """
+    texto = str(texto or "")
+    try:
+        if not texto.strip():
+            return texto, []
+        mantidas, barradas = [], []
+        for frase in re.split(r"(?<=[.!?])\s+|\n+", texto):
+            if not frase.strip():
+                continue
+            if RE_VERBO_ACAO.search(frase) and not _prova_para(frase, provas):
+                negada = re.search(r"(?i)\b(não|nao|nunca|jamais)\b", frase[:35])
+                if negada:
+                    mantidas.append(frase.strip())     # "não executei" é a verdade: fica
+                    continue
+                barradas.append(frase.strip()[:120])
+                continue
+            mantidas.append(frase.strip())
+        if not barradas:
+            return texto, []
+        corpo = " ".join(mantidas).strip()
+        saida = AVISO_ACAO_SEM_PROVA + ("\n\n" + corpo if corpo else "")
+        return saida, ["afirmação sem prova de ferramenta: " + b[:60] for b in barradas]
+    except Exception:
+        return texto, []
+
+
 def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, excluir=(),
                preciso=False):
     """Tenta os motores na ordem, trocando automaticamente quando um falha.
@@ -4458,6 +4654,7 @@ def anexar_recibos_trabalho(resposta, usos):
 
 
 def responder_com_ferramentas(historico, numero=None, preferir=None, preciso=False):
+    limpar_evidencias()      # prova de ferramenta vale por mensagem, não atravessa turno
     """Loop: o motor pode pedir ferramentas antes de responder. Antes da primeira
     chamada: (a) se o dono ensinou algo, a lição vira permanente; (b) se a pergunta é
     factual, busca na internet e injeta o contexto (resposta com fatos ao vivo)."""
@@ -4515,6 +4712,8 @@ def responder_com_ferramentas(historico, numero=None, preferir=None, preciso=Fal
         except Exception as e:
             resultado = f"A ferramenta falhou: {str(e)[:150]}"
         usos.append(f"{tipo.lower()}: {argumento[:50]}")
+        # Prova do turno: a resposta só pode afirmar execução com este resultado por trás.
+        registrar_evidencia(tipo, argumento, resultado)
         rastrear_entrega_trabalho(tipo, resultado, usos)
         conversa = conversa + [
             {"role": "assistant", "content": texto},
