@@ -294,11 +294,29 @@ def _desmente_a_si_mesma(linha):
 
 
 # ───────────────────────────────────────────────────────── pontuação
+ACENTOS = str.maketrans("áàâãäéèêëíìîïóòôõöúùûüç", "aaaaaeeeeiiiiooooouuuuc")
+
+
+def _raiz(palavra):
+    """Chave de comparação de palavra: tira plural e acento e corta em 6 letras.
+
+    MEDIDO EM 11/12/2026 (pergunta real de teste): "quais são as **pendências** abertas?" devolvia
+    contexto VAZIO nas duas camadas, porque a memória escreve "**PENDENTE** 08/12" — singular. Sem
+    isso, BM25 puro deixa a casa sem resposta para a própria lista de pendências.
+    `pendencia` e `pendente` → `penden`; `inscritos`/`inscrição` → `inscri`.
+    """
+    t = (palavra or "").translate(ACENTOS)
+    if len(t) > 4 and t.endswith("s"):
+        t = t[:-1]
+    return t[:6] if len(t) >= 6 else t
+
+
 def _pontuar(pergunta, itens):
     termos = dados._palavras(pergunta)
     if not termos:
         return []
-    docs = [(fonte, linha, Counter(dados._palavras(linha))) for fonte, linha in itens]
+    docs = [(fonte, linha, Counter(_raiz(p) for p in dados._palavras(linha)))
+            for fonte, linha in itens]
     total = len(docs)
     df = Counter()
     for _, _, cont in docs:
@@ -308,9 +326,10 @@ def _pontuar(pergunta, itens):
     for fonte, linha, cont in docs:
         pontos, casados = 0.0, set()
         for t in termos:
-            if cont.get(t):
-                idf = math.log(1 + total / (1 + df[t]))
-                pontos += (1 + math.log(cont[t])) * idf
+            chave = _raiz(t)
+            if cont.get(chave):
+                idf = math.log(1 + total / (1 + df[chave]))
+                pontos += (1 + math.log(cont[chave])) * idf
                 casados.add(t)
         if pontos <= 0:
             continue
@@ -352,8 +371,16 @@ def _agrupar(pontuados):
             rotulados.append((primeiro[0], primeiro[1], primeiro[2], primeiro[3], classe, ""))
             continue
         if classe != "medida":
-            # não é medição: fica só o registro mais recente (o resto é repetição do mesmo texto)
-            rotulados.append((primeiro[0], primeiro[1], primeiro[2], primeiro[3], classe, ""))
+            # não é medição: dois registros DISTINTOS do mesmo assunto convivem (as duas
+            # pendências de `pendencias.md`, por exemplo). Antes ficava só o primeiro e a lista de
+            # pendências aparecia pela metade; repetição literal continua saindo no dedupe.
+            vistos = set()
+            for item in itens[:2]:
+                k = _chave(item[2])
+                if k in vistos:
+                    continue
+                vistos.add(k)
+                rotulados.append((item[0], item[1], item[2], item[3], classe, ""))
             continue
         outros = itens[1:]
         mesma_data = [o for o in outros if o[3] and primeiro[3] and o[3] == primeiro[3]]
@@ -365,7 +392,10 @@ def _agrupar(pontuados):
         else:
             rotulados.append((primeiro[0], primeiro[1], primeiro[2], primeiro[3], classe, "atual"))
             escolhido, rotulo = outros[0], "historico"
-        rotulados.append((escolhido[0], escolhido[1], escolhido[2], escolhido[3], classe, rotulo))
+        # O par viaja junto: o histórico/conflito herda a nota do atual, senão o piso relativo
+        # podia comer justamente a linha que dá sentido ao rótulo (medido em 11/12/2026: o
+        # histórico de `inscritos` desapareceu e a resposta ficou só com o valor atual).
+        rotulados.append((primeiro[0], escolhido[1], escolhido[2], escolhido[3], classe, rotulo))
     return rotulados
 
 

@@ -33,9 +33,15 @@ class Local(unittest.TestCase):
   with patch.dict(os.environ,{'GITHUB_TOKEN':'fixture-segredo','GEMINI_API_KEY':'fixture-segredo'}),patch.object(M,'_executar_limitado',return_value=['ok',None]) as proc:
    self.assertEqual(M.responder('X'*4500),('ok',None));args=proc.call_args.args
    self.assertNotIn('GITHUB_TOKEN',args[3]);self.assertNotIn('GEMINI_API_KEY',args[3]);self.assertEqual(len(json.loads(args[1])['pergunta']),4500);self.assertIn('-I',args[0])
+ def test_contexto_8192_permitido_para_o_prompt_real(self):
+  # O prompt de sistema real (`comum.montar_system`) mede 3.763 tokens; com teto de 4096 o
+  # motor local recusava toda pergunta. 8192 é o valor que faz o caminho real caber.
+  with patch.object(M,'_executar_limitado',return_value=['ok',None]) as proc:
+   self.assertEqual(M.responder('x',contexto=8192),('ok',None))
+   self.assertEqual(json.loads(proc.call_args.args[1])['contexto'],8192)
  def test_limites_invalidos_nao_criam_processo(self):
   with patch.object(M,'_executar_limitado') as proc:
-   for kw in [{'timeout_s':float('nan')},{'timeout_s':0},{'max_tokens':-1},{'contexto':8192}]:self.assertIsNone(M.responder('x',**kw)[0])
+   for kw in [{'timeout_s':float('nan')},{'timeout_s':0},{'max_tokens':-1},{'contexto':12000},{'contexto':1000},{'contexto':'2048'}]:self.assertIsNone(M.responder('x',**kw)[0])
    proc.assert_not_called()
  def test_download_falho_preserva_arquivo_anterior(self):
   with tempfile.TemporaryDirectory() as d,patch.object(M,'CACHE',d),patch.object(M,'ARQUIVO','x.gguf'),patch.object(M,'MIN_BYTES',1),patch('urllib.request.urlopen',side_effect=OSError('falha')):
