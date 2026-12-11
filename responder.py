@@ -37,18 +37,23 @@ def contexto_da_casa(pergunta, com_origem=False):
     texto, origem = "", ""
     try:
         import contexto_vivo as _vivo
-        texto = _vivo.montar_contexto(pergunta) or ""
+        # `diagnosticar` (e não `montar_contexto`) porque quem engole exceção não avisa a queda:
+        # se der erro aqui, a reserva entra com os cuidados mínimos.
+        texto = (_vivo.diagnosticar(pergunta) or {}).get("texto") or ""
         origem = "contexto vivo"
     except Exception as e:
-        import comum as _C
-        _C.log(f"contexto vivo indisponível ({type(e).__name__}: {str(e)[:80]}); usando a camada antiga")
-    if not texto:
         try:
-            import dados as _d
-            texto = _d.montar_contexto(pergunta) or ""
-            origem = origem or "camada de dados"
+            import comum as _C
+            _C.log(f"contexto vivo falhou ({type(e).__name__}: {str(e)[:80]}); "
+                   "usando a reserva com cuidados mínimos")
         except Exception:
-            texto = texto or ""
+            pass
+        try:
+            import contexto_vivo as _vivo_reserva
+            texto = _vivo_reserva.contexto_de_reserva(pergunta) or ""
+            origem = "contexto de reserva" if texto else ""
+        except Exception:
+            texto, origem = "", ""
     return (texto, origem) if com_origem else texto
 
 
