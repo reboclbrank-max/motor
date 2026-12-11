@@ -149,7 +149,12 @@ def responder(pergunta, system="", max_tokens=420, timeout_s=120, contexto=2048)
     Pesos em disco continuam em cache. O modelo é descarregado a cada chamada,
     trocando latência de carga por cancelamento real e isolamento da configuração.
     """
-    if contexto not in (2048, 4096):
+    # 8192 ENTROU EM 11/12/2026 POR MEDIÇÃO: o prompt de sistema REAL do chat
+    # (`comum.montar_system`) tem 3.763 tokens. Com o teto de 4096 o motor local recusava
+    # TODA pergunta ("contexto local insuficiente") — ou seja, a base que "nunca dá 429"
+    # estava morta justamente no caminho real. Carga e geração medidas nesta máquina com
+    # n_ctx=8192: 1,1 s para carregar, 1 token em ~0,1 s; a memória do cache fica em mmap.
+    if contexto not in (2048, 4096, 8192):
         return None, "contexto local não permitido"
     if (type(max_tokens) is not int or not 1 <= max_tokens <= 4096 or
             type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or

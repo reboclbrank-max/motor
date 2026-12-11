@@ -203,6 +203,27 @@ def main():
         ok("pergunta só com palavra genérica não puxa fato de outro assunto",
            "inscritos observados" not in fatos(q_generico), fatos(q_generico)[:200])
 
+        # ── 3ª rodada (11/12/2026): plural × singular e lista de pendências completa ─────
+        q_pend = V.montar_contexto("quais são as pendências abertas?", raiz=raiz)
+        ok("pergunta no plural encontra a pendência escrita no singular",
+           "EM ABERTO" in q_pend and "PR #88" in q_pend, q_pend[:300])
+        ok("a lista de pendências vem completa (as duas, não só a primeira)",
+           "PR #88" in q_pend and "TikTok" in q_pend, q_pend[:400])
+        q_pend2 = V.montar_contexto("o que está pendente para gravar?", raiz=raiz)
+        ok("“pendente” no singular também acha", "TikTok" in q_pend2, q_pend2[:300])
+
+        # o histórico tem de sobreviver ao piso relativo mesmo quando o atual casa muito mais
+        q_verba = numa_memoria({"verba.md": [
+            "- verba: saldo observado 900 reais em 09/12/2026 (conta principal, depois do pagamento "
+            "do servidor de build e do domínio, conferido no extrato do banco).",
+            "- verba: saldo observado 1200 reais em 02/12/2026.",
+        ]}, "qual o saldo observado da verba da conta principal depois do pagamento do servidor?")
+        f_verba = fatos(q_verba)
+        ok("histórico sobrevive ao piso mesmo com o atual casando muito mais",
+           "900" in f_verba and "1200" in f_verba, f_verba)
+        ok("e continua rotulado como histórico",
+           "(histórico — valor anterior" in f_verba, f_verba[-260:])
+
         # orçamento, cota e determinismo continuam valendo
         ok("orçamento de caracteres é respeitado", len(q1) <= V.LIMITE_PADRAO, len(q1))
         from collections import Counter
