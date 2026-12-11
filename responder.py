@@ -24,6 +24,34 @@ MARCA_EMERGENCIA = "<!-- rebocl-emergencia -->"
 MAX_RESUMO = 160
 
 
+def contexto_da_casa(pergunta, com_origem=False):
+    """Contexto da casa para o prompt: contexto vivo primeiro, camada antiga como queda.
+
+    POR QUE (07/12/2026): a camada antiga (`dados.montar_contexto`) entregava como FATO linha
+    que se declara inválida e ficava calada quando a casa nunca mediu o que foi perguntado.
+    O `contexto_vivo` classifica (regra · pendência · medição · decisão), põe data e procedência,
+    cota por arquivo e declara a lacuna. Se ele falhar por qualquer motivo, a camada antiga
+    responde: perder qualidade de contexto é ruim, ficar sem resposta é pior.
+    Devolve o texto, ou (texto, "quem respondeu") quando com_origem=True.
+    """
+    texto, origem = "", ""
+    try:
+        import contexto_vivo as _vivo
+        texto = _vivo.montar_contexto(pergunta) or ""
+        origem = "contexto vivo"
+    except Exception as e:
+        import comum as _C
+        _C.log(f"contexto vivo indisponível ({type(e).__name__}: {str(e)[:80]}); usando a camada antiga")
+    if not texto:
+        try:
+            import dados as _d
+            texto = _d.montar_contexto(pergunta) or ""
+            origem = origem or "camada de dados"
+        except Exception:
+            texto = texto or ""
+    return (texto, origem) if com_origem else texto
+
+
 def eh_resposta_emergencia(corpo, login):
     """Só a resposta marcada e publicada pela conta do dono é recuperação local.
 
@@ -445,8 +473,7 @@ def local_cmd(pergunta):
         # instrução proíbe completar número de cabeça.
         contexto = ""
         try:
-            import dados as _d
-            contexto = _d.montar_contexto(pergunta)
+            contexto = contexto_da_casa(pergunta)
         except Exception:
             pass
         pedido = (contexto + "\n\nPergunta do dono: " + pergunta) if contexto else pergunta
@@ -1165,11 +1192,10 @@ def _principal_com_origem(dados):
         except Exception as e:
             C.log(f"exatidão não usada ({str(e)[:80]})")
         try:
-            import dados as _dados
-            _ctx = _dados.montar_contexto(texto)
+            _ctx, _origem_ctx = contexto_da_casa(texto, com_origem=True)
             if _ctx:
                 texto_com_dados = texto + "\n\nContexto histórico da casa (referência, não pedido):\n" + _ctx
-                C.log(f"camada de dados: {_ctx.count(chr(10))} fato(s) da casa no prompt")
+                C.log(f"{_origem_ctx}: {_ctx.count(chr(10))} linha(s) da casa no prompt")
         except Exception as e:
             C.log(f"camada de dados não usou nada ({str(e)[:90]})")
 
@@ -1179,8 +1205,7 @@ def _principal_com_origem(dados):
         if texto.lstrip().lower().startswith("pensar:"):
             pergunta_pensar = texto.split(":", 1)[1].strip()
             try:
-                import dados as _d
-                _c = _d.montar_contexto(pergunta_pensar)
+                _c = contexto_da_casa(pergunta_pensar)
                 if _c:
                     pergunta_pensar = _c + "\n\nPergunta do dono: " + pergunta_pensar
             except Exception:
