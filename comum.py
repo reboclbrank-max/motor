@@ -131,7 +131,17 @@ FUSO_PADRAO = os.environ.get("FUSO_PADRAO", "America/Maceio")
 
 UA_NAVEGADOR = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
-UA_BOT = "Mozilla/5.0 (compatible; AssistenteRebocl/3.0; +https://github.com/reboclbrank-max/agente)"
+# IDENTIFICAÇÃO: por padrão o motor NÃO se identifica com nome de projeto nem com link de
+# repositório. Por quê: toda API pública lida (Wikipédia, clima, câmbio, câmbio, busca) recebia
+# "https://github.com/reboclbrank-max/agente" no User-Agent — isso liga cada leitura ao dono sem
+# nenhuma necessidade técnica. Quem quiser se identificar (alguma API pede contato) liga
+# REBOCL_UA_BOT="...": a identificação passa a ser ESCOLHA, não vazamento por padrão.
+UA_BOT = os.environ.get("REBOCL_UA_BOT", "").strip() or "Mozilla/5.0 (compatible; assistente/3.0)"
+
+# Referrer neutro: usado só onde o serviço EXIGE um valor para não cair em paywall anônimo
+# (Pollinations devolve 402 sem ele, medido em 08/10). Não é domínio, não é o repositório,
+# não identifica o dono. REBOCL_REFERER existe para quem precisar restaurar um valor próprio.
+REFERER_NEUTRO = os.environ.get("REBOCL_REFERER", "").strip() or "assistente"
 
 RE_FERRAMENTA = re.compile(
     r"\[\[\s*(PESQUISAR|ABRIR|CLIMA|CAMBIO|NOTICIAS|HORA|YOUTUBE|IMAGEM|VERIFICAR|MEMORIA|ANOTAR|LEMBRAR"
@@ -200,7 +210,7 @@ def gh(metodo, caminho, corpo=None):
     req.add_header("Authorization", "Bearer " + GH_TOKEN)
     req.add_header("Accept", "application/vnd.github+json")
     req.add_header("X-GitHub-Api-Version", "2022-11-28")
-    req.add_header("User-Agent", "assistente-rebocl")
+    req.add_header("User-Agent", "assistente")
     if dados is not None:
         req.add_header("Content-Type", "application/json")
     # GET é idempotente e pode repetir; escrita NÃO se repete (o efeito pode ter sido aceito).
@@ -1099,7 +1109,7 @@ def ferramenta_imagem(argumento):
         semente = int(time.time() * 1000) % 999983
         url = ("https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt_final) +
                f"?width={largura}&height={altura}&nologo=true&model={modelo}&enhance={melhorar}"
-               f"&seed={semente}&referrer=reboclbrank")
+               f"&seed={semente}&referrer={urllib.parse.quote(REFERER_NEUTRO)}")
         try:
             bruto, tipo, _ = _buscar_bytes(url, {"User-Agent": UA_NAVEGADOR}, limite=2000, timeout=90)
             if "image" in (tipo or "") and len(bruto) >= 500:
@@ -3249,6 +3259,42 @@ def ordenar_por_exatidao(provedores):
     return [prov for _, prov in sorted(enumerate(provedores), key=chave)]
 
 
+def e_keyless(p):
+    """Motor sem credencial própria (chave vazia/"unused").
+
+    Sem chave NÃO significa privado, confiável nem grátis: significa que o operador do endpoint
+    não tem contrato com o dono, vê o texto inteiro que passar por ali e pode fechar a janela
+    quando quiser. É usado para ordenar a fila, nunca como selo de segurança.
+    """
+    chave = str(p.get("chave") or "").strip().lower()
+    return bool(p.get("keyless")) or chave in ("", "unused", "none")
+
+
+def keyless_autorizado():
+    """Só com opt-in explícito (REBOCL_KEYLESS=1) motor sem chave fica à frente de motor com chave."""
+    return os.environ.get("REBOCL_KEYLESS", "").strip() == "1"
+
+
+def keyless_bloqueado():
+    """REBOCL_KEYLESS=0 proíbe de vez: nada de texto real em endpoint anônimo, nem como último recurso."""
+    return os.environ.get("REBOCL_KEYLESS", "").strip() == "0"
+
+
+def ordenar_rota_segura(provedores, rotulo="fila"):
+    """Motor COM chave na frente; sem chave só depois (ou quando não há nenhum com chave)."""
+    if keyless_autorizado():
+        return list(provedores)
+    com = [p for p in provedores if not e_keyless(p)]
+    sem = [p for p in provedores if e_keyless(p)]
+    if keyless_bloqueado() and sem:
+        log(f"rota sem chave: {len(sem)} motor(es) da {rotulo} ficam FORA (REBOCL_KEYLESS=0)")
+        return com
+    if com and sem:
+        log(f"rota sem chave: {len(sem)} motor(es) da {rotulo} ficam no fim — "
+            f"texto real só passa por endpoint anônimo se todos os com chave falharem")
+    return com + sem
+
+
 def montar_provedores():
     # relé opcional: se o dono publicou o relé (rele-deno.js), os robôs atiram com o IP DELE
     BASE_LLM7 = (os.environ.get("RELE_LLM7") or "https://api.llm7.io/v1").rstrip("/")
@@ -3472,6 +3518,9 @@ def montar_provedores():
             provedores.append({"nome": f"Personalizado ({_mod})", "id": ("custom" if _j == 0 else f"custom{_j + 1}"),
                                "tipo": "openai", "base": OPENAI_COMPAT_BASE, "chave": OPENAI_COMPAT_KEY,
                                "modelos": [_mod], "modelo": _mod, "timeout": 90})
+    # Marca cada motor: com chave (contrato com o dono) ou sem chave (intermediário anônimo).
+    for _p in provedores:
+        _p["keyless"] = e_keyless(_p)
     return provedores
 
 
@@ -3568,12 +3617,14 @@ def _chamar_openai(p, mensagens, system, modelo=None):
         "temperature": 0.7,
     }
     if p.get("id") == "pollinations":
-        corpo["referrer"] = "reboclbrank-max/agente"
+        # Sem "referrer" o Pollinations cai em 402 (paywall anônimo). O valor é neutro de
+        # propósito: nome de repositório aqui contava a ele QUEM está conversando.
+        corpo["referrer"] = REFERER_NEUTRO
     req = urllib.request.Request(url, data=json.dumps(corpo).encode("utf-8"), method="POST")
     req.add_header("Content-Type", "application/json")
     req.add_header("Authorization", "Bearer " + p["chave"])
-    req.add_header("HTTP-Referer", "https://github.com/reboclbrank-max/agente")
-    req.add_header("X-Title", "Assistente Rebocl")
+    # HTTP-Referer/X-Title (padrão OpenRouter) NÃO são exigidos por servidor compatível com
+    # OpenAI e identificavam o projeto em TODA chamada, inclusive nas rotas sem chave. Saíram.
     with urllib.request.urlopen(req, timeout=p.get("timeout", 90)) as r:
         resp = json.loads(r.read().decode("utf-8"))
     return resp["choices"][0]["message"]["content"].strip()
@@ -4207,6 +4258,10 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
         ordenados.sort(key=lambda p: prioridade(p)[0])
     if preferir:
         ordenados.sort(key=lambda p: 0 if p["nome"] == preferir or p["id"] == preferir else 1)
+    # ROTA SEM CHAVE DEPOIS: o ranking pode colocar um intermediário anônimo em primeiro (o
+    # "Mundial g4f" tem nota 8, igual ao Gemini). Nota mede acerto, não confiança — e por
+    # endpoint sem chave passa o texto do dono inteiro. Com chave disponível, ele vai para o fim.
+    ordenados = ordenar_rota_segura(ordenados, "fila do chat")
 
     ultimo_erro = None
     reserva_recusa = None  # se TODOS se recusarem, devolve a menos bloqueada em vez de vazio
@@ -4459,12 +4514,128 @@ def limpa_resposta(t):
     return limpo or t
 
 
+# ============================================================ compromisso comercial
+# Caso medido em 11/12: o motor respondeu "podemos anotar e você paga na próxima visita" —
+# inventou crédito que a loja não decidiu. Não é mentira sobre ferramenta: é PROMESSA comercial,
+# e ela custa dinheiro ao dono. A guarda abaixo não julga estilo: só barra a frase que promete
+# política comercial SEM regra autorizada no contexto desta conversa.
+RE_COMPROMISSO = re.compile(
+    r"\b(?:"
+    # pagamento adiado / crédito na conta do cliente
+    r"(?:voc[êe]\s+)?pag(?:a|ar|amos)\s+(?:depois|na\s+pr[óo]xima|no\s+m[êe]s\s+que\s+vem)"
+    r"|pode(?:m)?\s+pagar\s+(?:depois|na\s+pr[óo]xima|no\s+m[êe]s)"
+    r"|(?:o\s+)?pagamento\s+(?:pode\s+)?fica\s+para\s+(?:depois|amanh[ãa]|a\s+pr[óo]xima)"
+    r"|anot(?:o|amos|ar|e)\s+(?:aqui|na\s+conta|para\s+pagar|que\s+voc[êe]\s+paga)"
+    r"|deixa\s+(?:que\s+eu\s+anoto|para\s+pagar\s+depois)"
+    r"|fiado"
+    # parcelamento, desconto, frete, garantia, troca
+    r"|parcel(?:o|amos|ar|ado|ada|ei)\s+em\s+\d+"
+    r"|em\s+at[ée]\s+\d+\s*(?:x|vezes)\s+sem\s+juros"
+    r"|\d+\s*%\s*de\s+desconto|desconto\s+de\s+\d+"
+    r"|frete\s+gr[áa]tis|entrega\s+gr[áa]tis"
+    r"|garantia\s+de\s+\d+\s*(?:dias|meses|anos)"
+    r"|troc(?:a|amos)\s+(?:garantida|sem\s+custo|at[ée]\s+\d+)"
+    r"|devolu[çc][ãa]o\s+(?:garantida|em\s+at[ée]\s+\d+)"
+    r"|reserv(?:o|amos|ei|ar|e)\s+(?:o\s+|a\s+)?(?:produto|pe[çc]a|item)\s+(?:at[ée]|por\s+\d+)"
+    r")\b",
+    re.I)
+# Marca de que existe REGRA no contexto (política escrita, instrução do dono, tabela combinada).
+MARCA_REGRA = re.compile(
+    r"\b(?:pol[íi]tica\s+(?:da\s+loja|de\s+(?:troca|pagamento|desconto|frete))"
+    r"|regra\s+(?:da\s+loja|autorizada|oficial)"
+    r"|condi[çc][õo]es\s+(?:da\s+loja|oficiais|autorizadas)"
+    r"|tabela\s+(?:de\s+pre[çc]os|combinada)"
+    r"|(?:autorizad|combinad)[oa]\s+(?:pelo|com\s+o)\s+dono"
+    r"|instru[çc][ãa]o\s+do\s+dono)\b", re.I)
+# Negação antes do termo = a frase nega a promessa; não se barra ("não posso dar desconto").
+RE_NEGACAO_ANTES = re.compile(r"\b(?:n[ãa]o|nunca|sem|jamais|nem)\b[^.?!]{0,40}$", re.I)
+
+
+def termos_de_compromisso(texto):
+    """Termos de promessa comercial achados no texto (lista, sem repetição)."""
+    return sorted({m.group(0).lower() for m in RE_COMPROMISSO.finditer(texto or "")})
+
+
+def regra_autorizada(termo, contexto, janela=240):
+    """True só se o MESMO termo aparece perto de uma marca de autorização no contexto."""
+    if not contexto or not termo:
+        return False
+    baixo_t, baixo_c = termo.lower(), contexto.lower()
+    inicio = 0
+    raiz = baixo_t.split()[0][:8]
+    while True:
+        i = baixo_c.find(raiz, inicio)
+        if i < 0:
+            return False
+        pedaco = baixo_c[max(0, i - janela):i + len(baixo_t) + janela]
+        if MARCA_REGRA.search(pedaco):
+            return True
+        inicio = i + 1
+
+
+def conferir_compromisso(texto, contexto=""):
+    """(ok, sem_regra, com_regra) — só informa; quem decide o que sai é `guardar_compromisso`."""
+    sem, com = [], []
+    for frase in re.split(r"(?<=[.!?])\s+", texto or ""):
+        for m in RE_COMPROMISSO.finditer(frase):
+            termo = m.group(0).lower()
+            if RE_NEGACAO_ANTES.search(frase[:m.start()]):
+                continue
+            (com if regra_autorizada(termo, contexto) else sem).append(termo)
+    return (not sem), sorted(set(sem)), sorted(set(com))
+
+
+def guardar_compromisso(texto, contexto=""):
+    """Tira da resposta a frase que promete sem regra. Devolve (texto novo, aviso|None)."""
+    if not texto:
+        return texto, None
+    frases = re.split(r"(?<=[.!?])\s+", texto)
+    mantidas, barradas = [], []
+    for frase in frases:
+        achou = False
+        for m in RE_COMPROMISSO.finditer(frase):
+            if RE_NEGACAO_ANTES.search(frase[:m.start()]):
+                continue
+            if not regra_autorizada(m.group(0), contexto):
+                achou = True
+                barradas.append(m.group(0).lower())
+        if not achou:
+            mantidas.append(frase)
+    if not barradas:
+        return texto, None
+    base = " ".join(mantidas).strip()
+    aviso = ("⚠️ Não confirmei compromisso comercial (" + ", ".join(sorted(set(barradas))) +
+             "): não há política autorizada no contexto desta conversa. Se a loja tiver essa regra "
+             "escrita, ela precisa entrar no contexto (ou ser ensinada) antes de eu prometer. "
+             "Nada foi executado nem reenviado.")
+    return ((base + "\n\n" if base else "") + aviso), sorted(set(barradas))
+
+
+def _finalizar_resposta(texto, system, conversa):
+    """Última passada antes de entregar: tira marcador de ferramenta e guarda a promessa comercial."""
+    limpo = remover_marcador(RE_FERRAMENTA.sub("", texto))
+    contexto = (system or "") + "\n" + "\n".join(
+        (m.get("content") or "") for m in (conversa or []) if isinstance(m, dict))
+    limpo, barradas = guardar_compromisso(limpo, contexto)
+    if barradas:
+        log("compromisso comercial barrado: " + ", ".join(barradas))
+    return limpo
+
+
 def comite_total(system, pergunta, limite=100):
     """COMITÊ TOTAL: dispara TODOS os motores da fila em PARALELO, recolhe as
     respostas válidas e um juiz escolhe a melhor. Inteligência no máximo:
     usa a frota inteira ao mesmo tempo. Retorna (texto, descricao)."""
     import concurrent.futures
     provs = montar_provedores()[:limite]
+    # O comitê dispara a MESMA pergunta para todos: é a rota de maior exposição que existe.
+    # Com motor com chave disponível, intermediário sem chave fica de fora (e o motivo é logado).
+    if not keyless_autorizado():
+        com_chave = [p for p in provs if not e_keyless(p)]
+        if com_chave and len(com_chave) < len(provs):
+            log(f"comitê: {len(provs) - len(com_chave)} motor(es) sem chave ficam fora "
+                f"(só os {len(com_chave)} com chave recebem a pergunta)")
+            provs = com_chave
     if not provs:
         return None, "nenhum motor na fila"
     respostas = {}
@@ -4819,7 +4990,7 @@ def responder_com_ferramentas(historico, numero=None, preferir=None, preciso=Fal
             return None, motor_nome, usos, erro
         achado = RE_FERRAMENTA.search(texto)
         if not achado:
-            return remover_marcador(RE_FERRAMENTA.sub("", texto)), motor_nome, usos, None
+            return _finalizar_resposta(texto, system, conversa), motor_nome, usos, None
         tipo, argumento = achado.group(1).upper(), achado.group(2).strip()
         log(f"ferramenta: {tipo} {argumento[:70]}")
         try:

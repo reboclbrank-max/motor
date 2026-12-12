@@ -18,6 +18,9 @@ import urllib.request
 
 import comum as C
 
+# UA neutro: nenhum serviço usado aqui exige identificar o projeto
+_UA = os.environ.get("REBOCL_UA_BOT", "").strip() or "Mozilla/5.0"
+
 ARQ_DIVULGACAO = "MEMORIA/divulgacao.json"
 MAX_REGISTROS = 300
 SITE = "https://reboclbrank-max.github.io/site/"
@@ -25,7 +28,7 @@ SITE = "https://reboclbrank-max.github.io/site/"
 
 def _http(method, url, corpo=None, cabeceras=None, timeout=60):
     dados = None
-    headers = {"User-Agent": "Mozilla/5.0 rebocl-divulgacao/1.0", **(cabeceras or {})}
+    headers = {"User-Agent": _UA, **(cabeceras or {})}
     if corpo is not None:
         if isinstance(corpo, dict):
             dados = json.dumps(corpo).encode()
@@ -88,7 +91,7 @@ def rentry_atualizar(texto_markdown):
     r = urllib.request.Request(url, method="POST",
         data=urllib.parse.urlencode({"csrfmiddlewaretoken": m.group(1),
             "text": texto_markdown, "edit_code": codigo, "status": "public"}).encode(),
-        headers={"User-Agent": "Mozilla/5.0 rebocl-divulgacao/1.0",
+        headers={"User-Agent": _UA,
                  "Referer": url,
                  "Cookie": "csrftoken=" + _re.search(r'name="csrfmiddlewaretoken"', html).group(0)[:0] or ""})
     with urllib.request.urlopen(r, timeout=60) as x:
@@ -108,7 +111,7 @@ def writeas_espelho(titulo, corpo_markdown):
 # ---------------------------------------------------------------- 4. Paste.rs
 def paste_snapshot(texto):
     r = urllib.request.Request("https://paste.rs/", data=texto.encode(),
-                               headers={"User-Agent": "Mozilla/5.0 rebocl-divulgacao/1.0"})
+                               headers={"User-Agent": _UA})
     with urllib.request.urlopen(r, timeout=60) as x:
         return x.read().decode().strip()
 
