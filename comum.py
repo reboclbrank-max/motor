@@ -1087,6 +1087,11 @@ def ferramenta_youtube(argumento):
 def ferramenta_imagem(argumento):
     if not argumento.strip():
         return "Preciso de uma descrição da imagem."
+    if not keyless_autorizado():
+        # O gerador de imagem é rota sem chave: o prompt do dono iria para intermediário anônimo.
+        return ("Não gerei a imagem: o único gerador disponível é rota sem chave (Pollinations), que "
+                "não tem aprovação para receber pedido do dono. Nada foi enviado. Para liberar de "
+                "propósito, REBOCL_KEYLESS=1.")
     prompt = argumento.strip()
     # estilos rápidos: "imagem pixel art: ..." / "imagem foto: ..." etc.
     estilos = {"pixel art": "pixel art, 16-bit, vibrante",
@@ -3276,18 +3281,34 @@ def keyless_autorizado():
 
 
 def keyless_bloqueado():
-    """REBOCL_KEYLESS=0 proíbe de vez: nada de texto real em endpoint anônimo, nem como último recurso."""
-    return os.environ.get("REBOCL_KEYLESS", "").strip() == "0"
+    """Motor sem chave é NÃO APROVADO por padrão.
+
+    Antes: sem chave entrava como último recurso sem ninguém perguntar — pergunta e memória da casa
+    iam para intermediário anônimo em silêncio. Agora o padrão é o contrário: sem `REBOCL_KEYLESS=1`
+    (aprovação explícita do dono) esses motores NÃO recebem nada, nem no fallback.
+    """
+    return os.environ.get("REBOCL_KEYLESS", "").strip() != "1"
+
+
+def _recusa_sem_rota(sem_aprovacao, motivo_local=""):
+    """Frase única de limitação: o que ficou de fora e por quê. Nada foi enviado."""
+    n = len(sem_aprovacao or [])
+    nomes = ", ".join(p.get("nome", "?") for p in (sem_aprovacao or [])[:4])
+    return ("Nenhuma rota aprovada disponível: não respondi e NÃO enviei sua mensagem nem o contexto "
+            f"para {n} motor(es) sem chave ({nomes}{'…' if n > 4 else ''}) porque eles não têm "
+            f"aprovação para esse uso. {motivo_local or 'Motor local indisponível.'} "
+            "Nada foi enviado por nenhuma outra rota. Para liberar os sem chave de propósito, é "
+            "preciso aprovação explícita (REBOCL_KEYLESS=1) — não é o padrão.")
 
 
 def ordenar_rota_segura(provedores, rotulo="fila"):
     """Motor COM chave na frente; sem chave só depois (ou quando não há nenhum com chave)."""
-    if keyless_autorizado():
-        return list(provedores)
     com = [p for p in provedores if not e_keyless(p)]
     sem = [p for p in provedores if e_keyless(p)]
     if keyless_bloqueado() and sem:
-        log(f"rota sem chave: {len(sem)} motor(es) da {rotulo} ficam FORA (REBOCL_KEYLESS=0)")
+        # padrão: sem aprovação explícita, motor sem chave não entra na fila (nem no fim)
+        log(f"rota sem chave: {len(sem)} motor(es) da {rotulo} ficam FORA "
+            f"(sem aprovação; REBOCL_KEYLESS=1 libera)")
         return com
     if com and sem:
         log(f"rota sem chave: {len(sem)} motor(es) da {rotulo} ficam no fim — "
@@ -4202,7 +4223,15 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
     continua existindo para marcar no log que a pergunta tem número.
     Devolve (texto, provedor_usado, erro_final)."""
     system = system if system is not None else ""
-    provedores = [p for p in montar_provedores() if not p.get("so_comite")]
+    todos = [p for p in montar_provedores() if not p.get("so_comite")]
+    # SEPARAÇÃO POR APROVAÇÃO: motor com chave é rota aprovada; sem chave só com opt-in explícito.
+    _fora = [p for p in todos if e_keyless(p)]
+    if _fora and not keyless_autorizado():
+        log(f"{len(_fora)} motor(es) sem chave NÃO aprovados: ficam fora do chat inteiro "
+            f"(fila, fallback e segunda passada). Aprovação é explícita: REBOCL_KEYLESS=1")
+    provedores = [p for p in todos if keyless_autorizado() or not e_keyless(p)]
+    aprovados = [p for p in provedores if not e_keyless(p)]
+    sem_aprovacao = [p for p in todos if e_keyless(p) and not keyless_autorizado()]
     provedores = ordenar_por_exatidao(provedores)
     # PISO DE NOTA: motor que errou demais no desafio não responde no caminho normal. Ele
     # fica de reserva e só entra se todos os outros falharem — aí a resposta vai marcada.
@@ -4214,7 +4243,10 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
     if excluir:
         provedores = [p for p in provedores if p["nome"] not in excluir]
     if not provedores:
-        return None, None, "nenhum motor configurado"
+        # Nenhum motor aprovado: não se manda por outra rota às escondidas. A fila segue vazia,
+        # o motor local (bloco de último recurso, já existente) tenta responder, e se não houver
+        # local a resposta é a recusa explicada — não um envio silencioso.
+        log("fila de motores aprovados VAZIA; tento o motor local e, se não houver, recuso com explicação")
     diag = ler_diagnostico()
     estados = diag.get("provedores", {})
     agora_iso = agora().isoformat()
@@ -4383,7 +4415,11 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
             log(f"motor local não respondeu: {_motivo}")
     except Exception as e:
         log(f"motor local indisponível: {str(e)[:100]}")
-    return None, None, str(ultimo_erro or "todos os motores falharam")
+    if sem_aprovacao:
+        return None, None, _recusa_sem_rota(sem_aprovacao, "Motor local não respondeu.")
+    if ultimo_erro is None:
+        return None, None, "nenhum motor configurado"
+    return None, None, str(ultimo_erro)
 
 
 # ---------------------------------------------------------------- desafio
@@ -4539,14 +4575,32 @@ RE_COMPROMISSO = re.compile(
     r"|reserv(?:o|amos|ei|ar|e)\s+(?:o\s+|a\s+)?(?:produto|pe[çc]a|item)\s+(?:at[ée]|por\s+\d+)"
     r")\b",
     re.I)
-# Marca de que existe REGRA no contexto (política escrita, instrução do dono, tabela combinada).
-MARCA_REGRA = re.compile(
-    r"\b(?:pol[íi]tica\s+(?:da\s+loja|de\s+(?:troca|pagamento|desconto|frete))"
-    r"|regra\s+(?:da\s+loja|autorizada|oficial)"
-    r"|condi[çc][õo]es\s+(?:da\s+loja|oficiais|autorizadas)"
-    r"|tabela\s+(?:de\s+pre[çc]os|combinada)"
-    r"|(?:autorizad|combinad)[oa]\s+(?:pelo|com\s+o)\s+dono"
-    r"|instru[çc][ãa]o\s+do\s+dono)\b", re.I)
+# FONTE ADEQUADA de regra comercial: a marca precisa ABRIR a linha (é cabeçalho de regra, não
+# palavra solta no meio de uma frase) e o conteúdo precisa estar declarado como norma da loja.
+# Uma palavra "autorizado" perto de "desconto" NÃO basta: era exatamente o furo anterior.
+MARCA_FONTE = re.compile(
+    r"^[ \t]*(?:[-*][ \t]*)?(?:"
+    r"(?:REGRA|REGRAS)[ \t]+(?:DA[ \t]+LOJA|DO[ \t]+DONO|OFICIA(?:L|IS)|AUTORIZADAS?)"
+    r"|(?:POL[ÍI]TICA|CONDI[ÇC][ÕO]ES|TABELA)[ \t]+(?:DA[ \t]+LOJA|OFICIA(?:L|IS)|AUTORIZADAS?|COMBINADA)"
+    r"|INSTRU[ÇC][ÃA]O[ \t]+DO[ \t]+DONO"
+    r"|REGRA[ \t]+AUTORIZADA"
+    r")[ \t]*[:—\-\u2013]?",
+    re.I | re.M)
+# Regra NEGADA não autoriza nada: "desconto não autorizado", "não há política de crédito".
+RE_NEGADA = re.compile(
+    # (a) negação ANTES da autoridade: "não há política autorizada", "sem regra oficial"
+    r"\b(?:n[ãa]o|nunca|jamais|nenhum[ao]?|sem)\b[^.\n;]{0,70}"
+    r"\b(?:autorizad|aprovad|oficial|permitid|vale|existe|h[áa])\b"
+    # (b) negação DA PRÓPRIA regra: "desconto de 10% não autorizado", "não vale para terceiros"
+    r"|\b(?:n[ãa]o|nunca|jamais)\s+(?:autorizad|aprovad|permitid|vale|se\s+aplica|est[áa]|é\b)", re.I)
+# Terceiro/nota de terceiro não é fonte de autoridade: cliente, comentário, citação, print.
+RE_TERCEIRO = re.compile(
+    r"^[ \t]*(?:>|[-*][ \t]*)?[ \t]*(?:o[ \t]+cliente|um[ \t]+cliente|a[ \t]+cliente|ele|ela|"
+    r"algu[ée]m|terceiro|o[ \t]+coment[áa]rio|coment[áa]rio|segundo|de[ \t]+acordo[ \t]+com|"
+    r"o[ \t]+dono[ \t]+disse|mensagem[ \t]+do[ \t]+cliente|print|segue[ \t]+o[ \t]+cliente)"
+    r"|[\"\u201c'`\u00ab]", re.I)
+
+
 # Negação antes do termo = a frase nega a promessa; não se barra ("não posso dar desconto").
 RE_NEGACAO_ANTES = re.compile(r"\b(?:n[ãa]o|nunca|sem|jamais|nem)\b[^.?!]{0,40}$", re.I)
 
@@ -4557,20 +4611,39 @@ def termos_de_compromisso(texto):
 
 
 def regra_autorizada(termo, contexto, janela=240):
-    """True só se o MESMO termo aparece perto de uma marca de autorização no contexto."""
+    """True só quando a regra vem de FONTE ADEQUADA e vale para AQUELE termo.
+
+    Três exigências (as três falhavam antes):
+      1. a marca de autoridade ABRE a linha (cabeçalho de regra), não aparece no meio de uma frase;
+      2. a linha não está NEGADA ("desconto não autorizado", "não há política de crédito");
+      3. não é fala de terceiro nem citação (cliente, comentário, print, aspas).
+    Continua heurístico e textual: é guarda, não contrato.
+    """
     if not contexto or not termo:
         return False
-    baixo_t, baixo_c = termo.lower(), contexto.lower()
-    inicio = 0
-    raiz = baixo_t.split()[0][:8]
-    while True:
-        i = baixo_c.find(raiz, inicio)
-        if i < 0:
-            return False
-        pedaco = baixo_c[max(0, i - janela):i + len(baixo_t) + janela]
-        if MARCA_REGRA.search(pedaco):
+    raiz = termo.lower().split()[0][:8]
+    blocos = re.split(r"\n[ \t]*\n", str(contexto))
+    for bloco in blocos:
+        linhas = [l for l in bloco.splitlines() if l.strip()]
+        if not linhas:
+            continue
+        primeira = linhas[0]
+        if not MARCA_FONTE.match(primeira):
+            continue
+        if RE_TERCEIRO.match(primeira):
+            continue
+        for linha in linhas:
+            baixa = linha.lower()
+            i = baixa.find(raiz)
+            if i < 0:
+                continue
+            if RE_TERCEIRO.match(primeira) or RE_TERCEIRO.match(linha) and not MARCA_FONTE.match(linha):
+                continue
+            antes = baixa[:i]
+            if RE_NEGADA.search(linha) or RE_NEGADA.search(antes[-janela:]):
+                continue
             return True
-        inicio = i + 1
+    return False
 
 
 def conferir_compromisso(texto, contexto=""):
@@ -4632,10 +4705,14 @@ def comite_total(system, pergunta, limite=100):
     # Com motor com chave disponível, intermediário sem chave fica de fora (e o motivo é logado).
     if not keyless_autorizado():
         com_chave = [p for p in provs if not e_keyless(p)]
-        if com_chave and len(com_chave) < len(provs):
-            log(f"comitê: {len(provs) - len(com_chave)} motor(es) sem chave ficam fora "
-                f"(só os {len(com_chave)} com chave recebem a pergunta)")
+        if len(com_chave) != len(provs):
+            log(f"comitê: {len(provs) - len(com_chave)} motor(es) sem chave ficam FORA "
+                f"(só os {len(com_chave)} aprovados recebem a pergunta)")
             provs = com_chave
+        if not provs:
+            # o comitê não tem versão local: se não há rota aprovada, ele não fala nada
+            return None, _recusa_sem_rota([p for p in montar_provedores() if e_keyless(p)],
+                                          "O comitê não roda no motor local.")
     if not provs:
         return None, "nenhum motor na fila"
     respostas = {}

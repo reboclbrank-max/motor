@@ -106,10 +106,13 @@ check("pensar_bem exclui o 1º motor no 2º", chamadas[1][1] == ("Motor 1",))
 importlib.reload(C)
 C.ler_remoto = lambda caminho, padrao="": store.get(caminho, padrao)
 C.escrever_remoto = fake_escrever
+# Estes três são DUBLÊS de motores APROVADOS (com chave, ainda que falsa): desde 11/12/2026
+# motor sem chave não entra na fila por padrão, e um dublê "sem chave" seria recusado antes de
+# chegar na lógica de preferir/excluir que este teste mede.
 C.montar_provedores = lambda: [
-    {"nome": "M1", "id": "m1", "tipo": "openai", "base": "x", "chave": "", "modelo": "m"},
-    {"nome": "M2", "id": "m2", "tipo": "openai", "base": "x", "chave": "", "modelo": "m"},
-    {"nome": "M3", "id": "m3", "tipo": "openai", "base": "x", "chave": "", "modelo": "m"},
+    {"nome": "M1", "id": "m1", "tipo": "openai", "base": "x", "chave": "sk-duble", "modelo": "m"},
+    {"nome": "M2", "id": "m2", "tipo": "openai", "base": "x", "chave": "sk-duble", "modelo": "m"},
+    {"nome": "M3", "id": "m3", "tipo": "openai", "base": "x", "chave": "sk-duble", "modelo": "m"},
 ]
 ordem = []
 
@@ -141,8 +144,8 @@ C.salvar_diagnostico = lambda d: True
 
 ordem.clear()
 C.montar_provedores = lambda: [
-    {"nome": "M1", "id": "m1", "tipo": "openai", "base": "x", "chave": "", "modelo": "m"},
-    {"nome": "M2", "id": "m2", "tipo": "openai", "base": "x", "chave": "", "modelo": "m"},
+    {"nome": "M1", "id": "m1", "tipo": "openai", "base": "x", "chave": "sk-duble", "modelo": "m"},
+    {"nome": "M2", "id": "m2", "tipo": "openai", "base": "x", "chave": "sk-duble", "modelo": "m"},
 ]
 
 
