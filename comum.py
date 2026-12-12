@@ -363,7 +363,30 @@ def _gravar_local_memoria(caminho, conteudo, estrito=False):
             raise
 
 
+# CAMINHOS PROTEGIDOS: mudar regra comercial é decisão do dono no repositório, não efeito
+# colateral de rotina. Escrita genérica (esta função) recusa. Não há escape por variável de
+# ambiente: se houvesse, qualquer processo com o PAT poderia virar autorizador.
+CAMINHOS_PROTEGIDOS = {"MEMORIA/regras-da-loja.md"}
+
+
+def _canonico(caminho):
+    """Reduz o caminho à forma MEMORIA/<arquivo>, venha ele relativo ou absoluto."""
+    limpo = str(caminho or "").strip().replace("\\", "/").lower()
+    limpo = limpo.lstrip("./")
+    marca = limpo.rfind("/memoria/")
+    if marca >= 0:
+        limpo = limpo[marca + 1:]
+    return limpo
+
+
+def caminho_protegido(caminho):
+    return _canonico(caminho) in {_canonico(c) for c in CAMINHOS_PROTEGIDOS}
+
+
 def escrever_remoto(caminho, conteudo, mensagem):
+    if caminho_protegido(caminho):
+        raise RuntimeError("caminho protegido: regras da loja só mudam por decisão explícita do "
+                           "dono no repositório; escrita genérica recusada")
     _gravar_local_memoria(caminho, conteudo)
     for tentativa in range(3):
         info = None
@@ -3325,6 +3348,57 @@ MARCA_SEM_ROTA = "Sem rota aprovada"
 MARCA_CHAMOU_SEM_RESPOSTA = "Rotas aprovadas chamadas"
 
 
+def desfecho_da_tentativa(exc=None, texto=None):
+    """O que se pode AFIRMAR sobre uma tentativa. Três estados, sem inventar o quarto.
+
+    - "erro_http": o serviço respondeu (com erro). A requisição chegou; ele recusou.
+    - "desconhecida": tempo limite / falha de conexão. NÃO sei se o provedor recebeu —
+      negar e afirmar são as duas mentiras possíveis aqui.
+    - "vazia"/"recusa": o serviço respondeu, mas sem conteúdo utilizável.
+    """
+    if exc is not None:
+        try:
+            import urllib.error as _ue
+            if isinstance(exc, _ue.HTTPError):
+                return "erro_http"
+        except Exception:
+            pass
+        if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+            return "desconhecida"
+        return "desconhecida"
+    if texto is not None:
+        return "vazia" if not str(texto).strip() else "resposta"
+    return "resposta"
+
+
+def _resumo_das_tentativas(tentativas):
+    """Agrupa por desfecho e escreve só o que foi observado."""
+    from collections import OrderedDict
+    grupos = OrderedDict()
+    vistos = set()
+    for t in tentativas or []:
+        chave = (t.get("desfecho", "desconhecida"), t.get("nome"), t.get("detalhe"))
+        if chave in vistos:
+            continue
+        vistos.add(chave)
+        grupos.setdefault(t.get("desfecho", "desconhecida"), []).append(t)
+    linhas = []
+    if "erro_http" in grupos:
+        nomes = ", ".join(f"{x['nome']} ({(x.get('detalhe') or 'erro HTTP')[:40]})" for x in grupos["erro_http"][:4])
+        linhas.append(f"{len(grupos['erro_http'])} rota(s) RESPONDERAM com erro — a requisição chegou "
+                      f"ao serviço e foi recusada: {nomes}.")
+    if "desconhecida" in grupos:
+        nomes = ", ".join(f"{x['nome']} ({(x.get('detalhe') or 'sem resposta')[:40]})" for x in grupos["desconhecida"][:4])
+        linhas.append(f"{len(grupos['desconhecida'])} rota(s) SEM RESPOSTA (tempo limite/conexão): "
+                      f"{nomes}. Nesses casos NÃO SEI dizer se o provedor recebeu a mensagem — pode "
+                      f"ter recebido e não respondido.")
+    if "vazia" in grupos:
+        linhas.append(f"{len(grupos['vazia'])} rota(s) responderam sem conteúdo utilizável.")
+    if "recusa" in grupos:
+        linhas.append(f"{len(grupos['recusa'])} rota(s) responderam recusando o pedido.")
+    return " ".join(linhas)
+
+
 def mensagem_de_falha(erro):
     """O que o dono lê quando não há resposta. Não finge que o chat respondeu."""
     detalhe = str(erro or "janelas dos motores fechadas")
@@ -3339,7 +3413,8 @@ def mensagem_de_falha(erro):
             "(ou reenvie com outras palavras) que eu respondo.")
 
 
-def _recusa_sem_rota(sem_aprovacao, motivo_local="", tentados=None, ultimo_erro=None):
+def _recusa_sem_rota(sem_aprovacao, motivo_local="", tentados=None, ultimo_erro=None,
+                     tentativas=None):
     """Diz o que REALMENTE aconteceu. Três situações, três frases — nunca a mesma.
 
     O erro que isto corrige: quando uma rota aprovada era chamada e falhava, a mensagem dizia
@@ -3359,11 +3434,13 @@ def _recusa_sem_rota(sem_aprovacao, motivo_local="", tentados=None, ultimo_erro=
                 unicos.append(_n)
         nomes_t = ", ".join(unicos[:5]) + ("…" if len(unicos) > 5 else "")
         motivo = f" Último erro: {str(ultimo_erro)[:160]}." if ultimo_erro else ""
-        tentativa_txt = (f"{len(tentados)} tentativa(s) em " if len(tentados) > len(unicos) else "")
+        tentativa_txt = f" em {len(tentados)} tentativa(s)" if len(tentados) > len(unicos) else ""
+        resumo = _resumo_das_tentativas(tentativas) or "Nenhuma delas deu resposta utilizável."
         return (f"{MARCA_CHAMOU_SEM_RESPOSTA}: chamei {len(unicos)} rota(s) aprovada(s) "
-                f"({nomes_t}) — {tentativa_txt}numeradas acima — e nenhuma respondeu.{motivo} A sua mensagem FOI enviada a essas "
-                f"rotas — e a mais nenhuma. {cauda_fora} {local} Não reenviei nada "
-                "automaticamente; se quiser, peça de novo.")
+                f"({nomes_t}){tentativa_txt}. {resumo}"
+                f"{motivo} O que posso afirmar: eu MONTEI E ENVIEI o pedido a essas rotas, e a mais "
+                f"nenhuma; o que cada uma fez com ele está descrito acima. {cauda_fora} {local} "
+                "Não reenviei nada automaticamente; se quiser, peça de novo.")
     return (f"{MARCA_SEM_ROTA}: nenhuma rota aprovada chegou a ser chamada, então nada foi "
             f"enviado. {cauda_fora} {local} Para liberar rotas sem chave de propósito é preciso "
             "aprovação explícita (REBOCL_KEYLESS=1) — não é o padrão. Rotas que vêm de "
@@ -4439,6 +4516,7 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
 
     ultimo_erro = None
     tentados = []          # nomes das rotas aprovadas realmente chamadas nesta execução
+    tentativas = []        # desfecho observado por tentativa (para não afirmar o que não se sabe)
     reserva_recusa = None  # se TODOS se recusarem, devolve a menos bloqueada em vez de vazio
     # duas passadas: direta e, se tudo falhar, uma segunda com espera (motores grátis oscilam)
     if _conf_mod is not None:
@@ -4468,6 +4546,8 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
             t0 = time.time()
             try:
                 texto = _chamar_provedor(p, mensagens, system)
+                tentativas.append({"nome": p.get("nome") or p.get("id"),
+                                   "desfecho": desfecho_da_tentativa(None, texto)})
                 if texto:
                     if _parece_recusa(texto):
                         log(f"motor {p['id']} se recusou a responder; pulando para o próximo sem parar")
@@ -4500,6 +4580,9 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
             except Exception as e:
                 ms = int((time.time() - t0) * 1000)
                 ultimo_erro = e
+                tentativas.append({"nome": p.get("nome") or p.get("id"),
+                                   "desfecho": desfecho_da_tentativa(e, None),
+                                   "detalhe": f"{type(e).__name__}: {str(e)[:80]}"})
                 log(f"motor {p['id']} falhou (passada {passada+1}, {ms} ms): {str(e)[:150]}")
                 try:
                     import rodizio as _rod
@@ -4561,7 +4644,8 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
         log(f"motor local indisponível: {str(e)[:100]}")
     if sem_aprovacao or tentados:
         return None, None, _recusa_sem_rota(sem_aprovacao, "Motor local não respondeu.",
-                                            tentados=tentados, ultimo_erro=ultimo_erro)
+                                            tentados=tentados, ultimo_erro=ultimo_erro,
+                                            tentativas=tentativas)
     if ultimo_erro is None:
         return None, None, "nenhum motor configurado"
     return None, None, str(ultimo_erro)
