@@ -61,6 +61,14 @@ contrato e sem fatura conhecida.
 - Quando não há rota aprovada, a ordem é: **motor local** (roda no disco, sem rede) e, se ele não
   estiver disponível, **recusa explicada** — nunca envio por outra rota às escondidas.
 - `REBOCL_KEYLESS=1` aprova os sem chave (continuam **depois** dos com chave, nunca na frente).
+- **Aprovação depende de ORIGEM, não de ter chave.** Cada motor carrega `origem`:
+  `codigo` (nasceu em `montar_provedores`), `config` (`OPENAI_COMPAT_*` do dono) ou `memoria`
+  (arquivo de memória, plantio, catálogo). Só `codigo`/`config` aprovam. Rota que apareceu por
+  conteúdo de memória **não se aprova sozinha** — nem com chave, nem com `REBOCL_KEYLESS=1`.
+  Para acrescentar rota legítima o caminho é código ou `OPENAI_COMPAT_BASE`, não memória.
+- **Falha honesta:** sem rota aprovada e sem motor local, a resposta é
+  `Sem rota aprovada: não respondi e NÃO enviei…`, exibida inteira (sem o conselho de
+  "reprocesse em minutos", que seria mentira sobre o motivo).
 
 ## Cabeçalho mínimo necessário (por serviço)
 
@@ -79,6 +87,7 @@ contrato e sem fatura conhecida.
 | motores com chave respondendo | normal | normal (sem chave fora da fila) |
 | todos os com chave falham | descia para endpoint anônimo em silêncio | motor local; se não houver, **recusa explicada** |
 | máquina sem nenhuma chave | respondia por anônimo | recusa, salvo `REBOCL_KEYLESS=1` |
+| rota vinda de memória/plantio | entrava como qualquer outra | **nunca** aprova (nem com chave) |
 | comitê (`comite_total`) | 39 motores, anônimos incluídos | só aprovados; sem aprovado, recusa |
 | geração de imagem | Pollinations (sem chave) | **recusa** por padrão (é rota sem chave) |
 | desafio de exatidão / teste de motores | — | continua usando os anônimos, mas só com **pergunta fictícia de prova**, nunca texto do dono |

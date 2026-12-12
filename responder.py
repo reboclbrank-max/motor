@@ -1292,11 +1292,10 @@ def _principal_com_origem(dados):
                 C.log(f"self-refine: {e}")
 
         if not resposta:
-            # NUNCA mais silêncio: falla com honestidade (a marca só grava COM resposta)
-            detalhe = str(erro)[:140] if erro else "janelas dos motores fechadas"
-            resposta = ("🚦 **Não consegui falar com nenhum motor agora** (" + detalhe + ").\n"
-                        "O IP do runner alterna janelas a cada hora — reprocesse em minutos "
-                        "(ou reenvie com outras palavras) que eu respondo.")
+            # NUNCA mais silêncio: falla com honestidade (a marca só grava COM resposta).
+            # A frase vem de comum.mensagem_de_falha: recusa por política NÃO pode ser contada
+            # como "janelas fechadas, tente de novo" — seria mentir sobre o motivo.
+            resposta = C.mensagem_de_falha(erro)
             motor_nome = None
             resposta_falha = True
 
