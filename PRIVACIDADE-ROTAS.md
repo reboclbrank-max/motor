@@ -66,9 +66,13 @@ contrato e sem fatura conhecida.
   (arquivo de memória, plantio, catálogo). Só `codigo`/`config` aprovam. Rota que apareceu por
   conteúdo de memória **não se aprova sozinha** — nem com chave, nem com `REBOCL_KEYLESS=1`.
   Para acrescentar rota legítima o caminho é código ou `OPENAI_COMPAT_BASE`, não memória.
-- **Falha honesta:** sem rota aprovada e sem motor local, a resposta é
-  `Sem rota aprovada: não respondi e NÃO enviei…`, exibida inteira (sem o conselho de
-  "reprocesse em minutos", que seria mentira sobre o motivo).
+- **Falha honesta, em três estados** (nunca a mesma frase):
+  1. `Sem rota aprovada: nenhuma rota aprovada chegou a ser chamada, então nada foi enviado…`
+     — com quantas rotas ficaram bloqueadas e por quê;
+  2. `Rotas aprovadas chamadas: chamei N rota(s) aprovada(s) (…) e nenhuma respondeu. Sua mensagem
+     FOI enviada a essas rotas — e a mais nenhuma…` — **não** diz "nada foi enviado";
+  3. sem motor nenhum configurado: `nenhum motor configurado`.
+  A frase de recusa por política aparece inteira, sem o conselho de "reprocesse em minutos".
 
 ## Cabeçalho mínimo necessário (por serviço)
 
@@ -91,6 +95,20 @@ contrato e sem fatura conhecida.
 | comitê (`comite_total`) | 39 motores, anônimos incluídos | só aprovados; sem aprovado, recusa |
 | geração de imagem | Pollinations (sem chave) | **recusa** por padrão (é rota sem chave) |
 | desafio de exatidão / teste de motores | — | continua usando os anônimos, mas só com **pergunta fictícia de prova**, nunca texto do dono |
+
+## Regras da loja: procedência e quem pode alterar
+
+- Fonte única: `MEMORIA/regras-da-loja.md`, lida por `regras_da_loja()` **direto do repositório**
+  (com cache de 60 s). O prompt leva uma cópia apenas informativa: autorização **não** é lida do
+  prompt, nem do contexto, nem de documento recuperado.
+- Quem consegue alterar o arquivo: (a) o dono, pelo repositório ou por `sincronizar.py subir` (que
+  envia o que estiver na pasta local de memória); (b) qualquer workflow com o `PAT_MEMORIA`; (c)
+  qualquer pessoa com permissão de escrita no repo. **O chat não consegue**: nenhuma ferramenta
+  escreve nesse caminho — `escrever_remoto` só recebe caminhos fixos do código, e `APRENDER` grava
+  lições em outro arquivo. Lição aprendida em conversa **não** autoriza desconto.
+- Prova de procedência: sha256 do conteúdo é calculado e logado a cada carga. Com
+  `REBOCL_REGRAS_SHA` definido, hash diferente ⇒ **regras ignoradas** (nenhuma promessa liberada).
+  Sem o pin, a confiança é a mesma do repositório de memória — não há assinatura criptográfica.
 
 ## O que continua exposto (limites, não promessas)
 
