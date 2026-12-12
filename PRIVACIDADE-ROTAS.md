@@ -55,8 +55,12 @@ contrato e sem fatura conhecida.
   um valor próprio quando algum serviço exigir contato.
 - `montar_provedores()` marca cada motor (`keyless`) e `ordenar_rota_segura()` põe os com chave na
   frente — vale no chat e no comitê.
-- `REBOCL_KEYLESS=1` libera explicitamente o contrário; `REBOCL_KEYLESS=0` **proíbe** rota anônima
-  (usa só motor com chave; sem nenhum, devolve "nenhum motor configurado").
+- **Política atual (11/12/2026, rodada de memória e autorizações):** motor sem chave é **NÃO
+  APROVADO por padrão**. Sem `REBOCL_KEYLESS=1`, ele não recebe nada — nem na fila, nem no fallback,
+  nem na segunda passada, nem no comitê. Aprovar é decisão explícita do dono.
+- Quando não há rota aprovada, a ordem é: **motor local** (roda no disco, sem rede) e, se ele não
+  estiver disponível, **recusa explicada** — nunca envio por outra rota às escondidas.
+- `REBOCL_KEYLESS=1` aprova os sem chave (continuam **depois** dos com chave, nunca na frente).
 
 ## Cabeçalho mínimo necessário (por serviço)
 
@@ -67,6 +71,17 @@ contrato e sem fatura conhecida.
 | Quillbot | `origin`, `referer` do próprio quillbot, `platform-type`, `qb-product`, `webapp-version` | são da página dele; não identificam o dono |
 | GitHub API | `User-Agent` qualquer + `Authorization` | exige UA, não exige nome de projeto |
 | Wikipédia/clima/câmbio/busca | nada além de UA comum | UA com link era cortesia, não requisito |
+
+## Impacto na disponibilidade (medido por leitura de código + testes offline)
+
+| situação | antes | agora |
+|---|---|---|
+| motores com chave respondendo | normal | normal (sem chave fora da fila) |
+| todos os com chave falham | descia para endpoint anônimo em silêncio | motor local; se não houver, **recusa explicada** |
+| máquina sem nenhuma chave | respondia por anônimo | recusa, salvo `REBOCL_KEYLESS=1` |
+| comitê (`comite_total`) | 39 motores, anônimos incluídos | só aprovados; sem aprovado, recusa |
+| geração de imagem | Pollinations (sem chave) | **recusa** por padrão (é rota sem chave) |
+| desafio de exatidão / teste de motores | — | continua usando os anônimos, mas só com **pergunta fictícia de prova**, nunca texto do dono |
 
 ## O que continua exposto (limites, não promessas)
 
