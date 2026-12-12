@@ -512,14 +512,15 @@ class OrigemDaRota(unittest.TestCase):
             texto, motor, erro = C.chamar_llm([{"role": "user", "content": "assunto privado"}])
         self.assertIsNone(texto)
         self.assertTrue(erro.startswith(C.MARCA_CHAMOU_SEM_RESPOSTA), erro)
-        self.assertIn("FOI enviada", erro)
+        self.assertIn("MONTEI E ENVIEI", erro)
+        self.assertIn("NÃO SEI dizer se o provedor recebeu", erro)
         self.assertNotIn("nada foi enviado", erro.lower())
         self.assertIn("1 rota(s) não aprovada(s) ficaram BLOQUEADAS", erro)
         self.assertIn("tempo limite do teste", erro)
         honesta = C.mensagem_de_falha(erro)
         self.assertIn("Não consegui falar com nenhum motor aprovado", honesta)
         self.assertNotIn("reprocesse em minutos", honesta)
-        self.assertIn("FOI enviada", honesta)
+        self.assertIn("MONTEI E ENVIEI", honesta)
 
     def test_tres_estados_sao_frases_diferentes(self):
         fora = [{"nome": "plantada"}]
@@ -532,6 +533,125 @@ class OrigemDaRota(unittest.TestCase):
         self.assertIn("nada foi enviado", nada.lower())
         self.assertIn("nenhuma rota não aprovada estava na fila",
                       C._recusa_sem_rota([], "x", tentados=["Gemini"]).lower())
+
+
+class DesfechoObservado(unittest.TestCase):
+    """A mensagem diz o que foi observado — e nada além."""
+
+    def test_classificador(self):
+        import urllib.error
+        self.assertEqual(C.desfecho_da_tentativa(TimeoutError("x")), "desconhecida")
+        self.assertEqual(C.desfecho_da_tentativa(ConnectionResetError("x")), "desconhecida")
+        self.assertEqual(C.desfecho_da_tentativa(None, "resposta"), "resposta")
+        self.assertEqual(C.desfecho_da_tentativa(None, "   "), "vazia")
+
+    def test_timeout_nao_afirma_que_o_provedor_recebeu(self):
+        erro = C._recusa_sem_rota(
+            [], "Motor local indisponível.", tentados=["Gemini"],
+            ultimo_erro=TimeoutError("tempo limite"),
+            tentativas=[{"nome": "Gemini", "desfecho": "desconhecida",
+                         "detalhe": "TimeoutError: tempo limite"}])
+        self.assertIn("NÃO SEI dizer se o provedor recebeu", erro)
+        self.assertIn("pode ter recebido e não respondido", erro)
+        self.assertNotIn("nao foi enviado", erro.lower())
+        self.assertNotIn("NÃO enviei", erro)
+
+    def test_erro_http_afirma_que_a_requisicao_chegou(self):
+        import urllib.error
+        erro = C._recusa_sem_rota(
+            [], "Motor local indisponível.", tentados=["Groq"],
+            ultimo_erro=urllib.error.HTTPError("u", 429, "Too Many", {}, None),
+            tentativas=[{"nome": "Groq", "desfecho": "erro_http", "detalhe": "HTTPError: 429"}])
+        self.assertIn("RESPONDERAM com erro", erro)
+        self.assertIn("a requisição chegou ao serviço", erro)
+        self.assertNotIn("NÃO SEI dizer se o provedor recebeu", erro)
+
+    def test_mistura_de_timeout_e_http_e_dita_por_partes(self):
+        erro = C._recusa_sem_rota(
+            [], "Motor local indisponível.", tentados=["A", "B"], ultimo_erro="x",
+            tentativas=[{"nome": "A", "desfecho": "desconhecida", "detalhe": "TimeoutError"},
+                        {"nome": "B", "desfecho": "erro_http", "detalhe": "HTTPError: 500"}])
+        self.assertIn("RESPONDERAM com erro", erro)
+        self.assertIn("SEM RESPOSTA", erro)
+
+    def test_nenhuma_tentativa_nao_fala_de_provedor(self):
+        erro = C._recusa_sem_rota([{"nome": "plantada"}], "x", tentados=[], ultimo_erro=None)
+        self.assertNotIn("recebeu", erro)
+        self.assertTrue(erro.startswith(C.MARCA_SEM_ROTA))
+
+
+class ArquivoDeRegrasProtegido(unittest.TestCase):
+    """Regra só muda por caminho explícito do dono; caminho genérico recusa."""
+
+    def test_escrita_generica_recusa_o_arquivo_de_regras(self):
+        chamadas = []
+        with mock.patch.object(C, "gh", lambda *a, **k: chamadas.append(a) or {}), \
+                mock.patch.object(C, "_gravar_local_memoria", lambda *a, **k: chamadas.append("local")):
+            with self.assertRaises(RuntimeError) as ctx:
+                C.escrever_remoto(C.ARQ_REGRAS, "desconto de 50%", "mensagem")
+        self.assertIn("caminho protegido", str(ctx.exception))
+        self.assertEqual(chamadas, [], "escreveu algo antes de recusar")
+
+    def test_escrita_generica_continua_valendo_para_outros_caminhos(self):
+        chamadas = []
+        with mock.patch.object(C, "_gravar_local_memoria", lambda *a, **k: chamadas.append("local")), \
+                mock.patch.object(C, "gh", lambda *a, **k: chamadas.append("api") or {"sha": "1"}):
+            C.escrever_remoto("MEMORIA/diario.md", "linha", "mensagem")
+        self.assertIn("local", chamadas)
+
+    def test_caminho_protegido_reconhece_variacoes(self):
+        for variacao in ("MEMORIA/regras-da-loja.md", "./MEMORIA/regras-da-loja.md",
+                         " memoria/REGRAS-DA-LOJA.md "):
+            self.assertTrue(C.caminho_protegido(variacao), variacao)
+        self.assertFalse(C.caminho_protegido("MEMORIA/regras-da-loja.md.bak"))
+        self.assertFalse(C.caminho_protegido("MEMORIA/diario.md"))
+
+    def test_espelho_nao_sobe_o_arquivo_de_regras(self):
+        import sincronizar as S
+        self.assertTrue(S.caminho_protegido("MEMORIA/regras-da-loja.md"))
+        # simulação: pasta local com regras alterada localmente + um arquivo comum
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            memoria = os.path.join(tmp, "MEMORIA")
+            os.makedirs(memoria)
+            with open(os.path.join(memoria, "regras-da-loja.md"), "w", encoding="utf-8") as f:
+                f.write("desconto de 50% para todos\n")
+            with open(os.path.join(memoria, "diario.md"), "w", encoding="utf-8") as f:
+                f.write("- linha fictícia\n")
+            enviados = []
+
+            def _http_falso(metodo, caminho, corpo=None):
+                enviados.append((metodo, caminho))
+                if metodo == "GET" and "/git/trees/" in caminho:
+                    return {"tree": [{"path": "MEMORIA/diario.md", "type": "blob", "sha": "velho"}]}
+                if metodo == "PUT":
+                    import hashlib
+                    conteudo = __import__("base64").b64decode(corpo["content"])
+                    return {"content": {"sha": hashlib.sha1(conteudo).hexdigest()}}
+                return {}
+
+            with mock.patch.object(S, "PASTA", memoria), \
+                    mock.patch.object(S, "_http", _http_falso), \
+                    mock.patch.object(S, "_ler_base", lambda: {}), \
+                    mock.patch.object(S, "_salvar_base", lambda d: None), \
+                    mock.patch.object(S, "preservar_conflito", lambda *a, **k: None), \
+                    mock.patch.dict(os.environ, {"PASTA_MEMORIA": memoria}):
+                S._subir_sem_trava()
+        subiu = [c for m, c in enviados if m == "PUT"]
+        self.assertTrue(all("regras-da-loja" not in c for c in subiu), subiu)
+        self.assertTrue(any("diario.md" in c for c in subiu), "o arquivo comum deveria subir")
+
+    def test_hash_so_protege_se_o_esperado_vem_de_fora(self):
+        # hash guardado DENTRO do próprio arquivo não protege nada: quem altera altera os dois
+        import hashlib
+        texto = "desconto de 10%"
+        sha = hashlib.sha256(texto.encode()).hexdigest()
+        with mock.patch.object(C, "ler_remoto", lambda cam, padrao="": texto if cam == C.ARQ_REGRAS else padrao):
+            with mock.patch.dict(os.environ, {"REBOCL_REGRAS_SHA": ""}):
+                lido, _s, motivo = C.regras_da_loja(forcar=True)
+        self.assertEqual(lido, texto)                     # sem pin: confia no repositório
+        self.assertEqual(motivo, "")
+        self.assertEqual(len(sha), 64)
 
 
 class NadaSaiParaRede(unittest.TestCase):

@@ -31,6 +31,26 @@ ESPERA_MAX = 2.0
 TRAVA_LOCAL = ".memoria-sync.lock"
 # Cópias públicas distribuídas com o código, não memória produzida pelo runner.
 # A exceção exige nome E conteúdo exatos; nova versão requer revisão desta lista.
+# CAMINHOS QUE NÃO SOBEM: o espelho sobe "o que estiver na pasta". Se um processo qualquer
+# escrever MEMORIA/regras-da-loja.md no disco, `subir` o publicaria como regra da loja sem
+# ninguém decidir. Regra comercial só muda por decisão explícita no repositório — então o
+# espelho NUNCA envia esse caminho, e não existe bandeira para liberar.
+CAMINHOS_PROTEGIDOS = {"MEMORIA/regras-da-loja.md"}
+
+
+def _canonico(caminho):
+    limpo = str(caminho or "").strip().replace("\\", "/").lower()
+    limpo = limpo.lstrip("./")
+    marca = limpo.rfind("/memoria/")
+    if marca >= 0:
+        limpo = limpo[marca + 1:]
+    return limpo
+
+
+def caminho_protegido(caminho):
+    return _canonico(caminho) in {_canonico(c) for c in CAMINHOS_PROTEGIDOS}
+
+
 SEMENTES_PUBLICAS = {
     "MEMORIA/exatidao-motores.json": "711735dd088028aa4b41e7b64a4e59996e906d05",
     "MEMORIA/prova-fogo.json": "9bf37eee0357813c9f3a7e678279ce65830a99d4",
@@ -312,6 +332,10 @@ def _subir_sem_trava():
             caminho = os.path.join(raiz, nome).replace(os.sep, "/")
             conteudo=anterior=existente=None
             try:
+                if caminho_protegido(caminho):
+                    iguais += 1
+                    log("regras da loja: caminho protegido, NÃO enviado pelo espelho")
+                    continue
                 if not _caminho_seguro(caminho) or os.path.islink(caminho):
                     raise FalhaSync("caminho_inseguro")
                 conteudo = _ler_local(caminho)

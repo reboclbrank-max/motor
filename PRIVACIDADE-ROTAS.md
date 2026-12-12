@@ -73,6 +73,15 @@ contrato e sem fatura conhecida.
      FOI enviada a essas rotas — e a mais nenhuma…` — **não** diz "nada foi enviado";
   3. sem motor nenhum configurado: `nenhum motor configurado`.
   A frase de recusa por política aparece inteira, sem o conselho de "reprocesse em minutos".
+- **Dentro do caso 2, o desfecho é por tentativa** (não se afirma o que não se viu):
+  - `erro_http` → "RESPONDERAM com erro — a requisição chegou ao serviço e foi recusada";
+  - `desconhecida` (tempo limite / falha de conexão) → "SEM RESPOSTA … NÃO SEI dizer se o provedor
+    recebeu a mensagem — pode ter recebido e não respondido";
+  - `vazia` / `recusa` → responderam, mas sem conteúdo utilizável.
+  O que a mensagem afirma é só isto: "MONTEI E ENVIEI o pedido a essas rotas, e a mais nenhuma".
+- **`MEMORIA/regras-da-loja.md` é caminho protegido:** `escrever_remoto` recusa escrever nele (sem
+  escape por variável de ambiente) e `sincronizar.py subir` **não envia** esse arquivo, mesmo que
+  alguém o altere no disco. Mudar regra = decisão explícita do dono no repositório.
 
 ## Cabeçalho mínimo necessário (por serviço)
 
