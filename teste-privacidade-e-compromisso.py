@@ -512,15 +512,20 @@ class OrigemDaRota(unittest.TestCase):
             texto, motor, erro = C.chamar_llm([{"role": "user", "content": "assunto privado"}])
         self.assertIsNone(texto)
         self.assertTrue(erro.startswith(C.MARCA_CHAMOU_SEM_RESPOSTA), erro)
-        self.assertIn("MONTEI E ENVIEI", erro)
-        self.assertIn("NÃO SEI dizer se o provedor recebeu", erro)
+        # 12/12/2026: não se afirma entrega (o erro foi tempo limite) nem "a mais nenhuma";
+        # afirma-se a TENTATIVA e a impossibilidade de confirmar o recebimento.
+        self.assertIn("foram TENTADAS", erro)
+        self.assertIn("não é possível confirmar se o provedor recebeu a mensagem", erro)
+        self.assertNotIn("MONTEI E ENVIEI", erro)
+        self.assertNotIn("a mais nenhuma", erro)
+        self.assertNotIn("foi enviada", erro.lower())
         self.assertNotIn("nada foi enviado", erro.lower())
         self.assertIn("1 rota(s) não aprovada(s) ficaram BLOQUEADAS", erro)
         self.assertIn("tempo limite do teste", erro)
         honesta = C.mensagem_de_falha(erro)
-        self.assertIn("Não consegui falar com nenhum motor aprovado", honesta)
+        self.assertIn("Nenhuma rota aprovada deu resposta utilizável", honesta)
         self.assertNotIn("reprocesse em minutos", honesta)
-        self.assertIn("MONTEI E ENVIEI", honesta)
+        self.assertIn("não é possível confirmar se o provedor recebeu", honesta)
 
     def test_tres_estados_sao_frases_diferentes(self):
         fora = [{"nome": "plantada"}]
@@ -536,7 +541,14 @@ class OrigemDaRota(unittest.TestCase):
 
 
 class DesfechoObservado(unittest.TestCase):
-    """A mensagem diz o que foi observado — e nada além."""
+    """A mensagem diz o que foi observado — e nada além.
+
+    Regras desta classe (12/12/2026):
+    - resposta HTTP: o texto informa o CÓDIGO recebido; não afirma genericamente que a
+      requisição "foi recusada" nem que nenhuma operação aconteceu;
+    - tempo limite / falha de conexão: diz que houve TENTATIVA e que não se pode confirmar
+      se o provedor recebeu; não afirma envio a todas as rotas nem a nenhuma outra.
+    """
 
     def test_classificador(self):
         import urllib.error
@@ -544,40 +556,130 @@ class DesfechoObservado(unittest.TestCase):
         self.assertEqual(C.desfecho_da_tentativa(ConnectionResetError("x")), "desconhecida")
         self.assertEqual(C.desfecho_da_tentativa(None, "resposta"), "resposta")
         self.assertEqual(C.desfecho_da_tentativa(None, "   "), "vazia")
+        self.assertEqual(C.desfecho_da_tentativa(
+            urllib.error.HTTPError("u", 503, "x", {}, None), None), "erro_http")
 
-    def test_timeout_nao_afirma_que_o_provedor_recebeu(self):
+    def test_codigo_http_e_lido_da_excecao(self):
+        import urllib.error
+        self.assertEqual(C.codigo_http(urllib.error.HTTPError("u", 429, "x", {}, None)), 429)
+        self.assertIsNone(C.codigo_http(TimeoutError("x")))
+        self.assertEqual(C.detalhe_da_tentativa(
+            urllib.error.HTTPError("u", 503, "x", {}, None)), "HTTP 503")
+        self.assertIn("TimeoutError", C.detalhe_da_tentativa(TimeoutError("tempo limite")))
+
+    def test_timeout_diz_que_houve_tentativa_sem_confirmar_recebimento(self):
         erro = C._recusa_sem_rota(
             [], "Motor local indisponível.", tentados=["Gemini"],
             ultimo_erro=TimeoutError("tempo limite"),
             tentativas=[{"nome": "Gemini", "desfecho": "desconhecida",
                          "detalhe": "TimeoutError: tempo limite"}])
-        self.assertIn("NÃO SEI dizer se o provedor recebeu", erro)
+        # (a) houve tentativa — dito com essas palavras
+        self.assertIn("foram TENTADAS", erro)
+        # (b) não é possível confirmar o recebimento
+        self.assertIn("não é possível confirmar se o provedor recebeu a mensagem", erro)
         self.assertIn("pode ter recebido e não respondido", erro)
-        self.assertNotIn("nao foi enviado", erro.lower())
+        # (c) nada de entrega afirmada, nem no todo nem no "nenhuma outra"
+        self.assertNotIn("MONTEI E ENVIEI", erro)
+        self.assertNotIn("a mais nenhuma", erro)
+        self.assertNotIn("foi enviada", erro.lower())
+        self.assertNotIn("nada foi enviado", erro.lower())
         self.assertNotIn("NÃO enviei", erro)
 
-    def test_erro_http_afirma_que_a_requisicao_chegou(self):
+    def test_resposta_http_informa_o_codigo_sem_afirmar_recusa(self):
         import urllib.error
         erro = C._recusa_sem_rota(
             [], "Motor local indisponível.", tentados=["Groq"],
             ultimo_erro=urllib.error.HTTPError("u", 429, "Too Many", {}, None),
-            tentativas=[{"nome": "Groq", "desfecho": "erro_http", "detalhe": "HTTPError: 429"}])
-        self.assertIn("RESPONDERAM com erro", erro)
-        self.assertIn("a requisição chegou ao serviço", erro)
+            tentativas=[{"nome": "Groq", "desfecho": "erro_http", "detalhe": "HTTP 429"}])
+        self.assertIn("HTTP 429", erro)
+        self.assertIn("1 rota deu resposta HTTP", erro)
+        # o código não é repetido num "Último erro" redundante
+        self.assertNotIn("Último erro", erro)
+        # nada de "foi recusada" nem de garantia sobre a operação
+        self.assertNotIn("foi recusada", erro.lower())
+        self.assertNotIn("nenhuma operação", erro.lower())
+        self.assertNotIn("nada aconteceu", erro.lower())
+        # não inventa o contrário do que o 429 diz
         self.assertNotIn("NÃO SEI dizer se o provedor recebeu", erro)
+
+    def test_codigo_de_erro_do_servidor_tambem_e_so_o_codigo(self):
+        erro = C._recusa_sem_rota(
+            [], "Motor local indisponível.", tentados=["Nvidia"],
+            ultimo_erro="HTTP 500",
+            tentativas=[{"nome": "Nvidia", "desfecho": "erro_http", "detalhe": "HTTP 500"}])
+        self.assertIn("HTTP 500", erro)
+        self.assertNotIn("foi recusada", erro.lower())
 
     def test_mistura_de_timeout_e_http_e_dita_por_partes(self):
         erro = C._recusa_sem_rota(
             [], "Motor local indisponível.", tentados=["A", "B"], ultimo_erro="x",
             tentativas=[{"nome": "A", "desfecho": "desconhecida", "detalhe": "TimeoutError"},
-                        {"nome": "B", "desfecho": "erro_http", "detalhe": "HTTPError: 500"}])
-        self.assertIn("RESPONDERAM com erro", erro)
-        self.assertIn("SEM RESPOSTA", erro)
+                        {"nome": "B", "desfecho": "erro_http", "detalhe": "HTTP 500"}])
+        self.assertIn("HTTP 500", erro)
+        self.assertIn("foram TENTADAS", erro)
+        self.assertIn("não é possível confirmar se o provedor recebeu", erro)
+        # o fecho não pode generalizar entrega para "todas"
+        self.assertNotIn("todas", erro.lower())
+        self.assertNotIn("MONTEI E ENVIEI", erro)
+
+    def test_sem_desfecho_registrado_nao_afirma_entrega_nem_ausencia(self):
+        erro = C._recusa_sem_rota([], "Motor local indisponível.", tentados=["Gemini"],
+                                  ultimo_erro="HTTP 429", tentativas=None)
+        self.assertIn("houve tentativa", erro)
+        self.assertIn("não afirmo entrega nem ausência de entrega", erro)
+        self.assertNotIn("nada foi enviado", erro.lower())
+        self.assertNotIn("MONTEI E ENVIEI", erro)
 
     def test_nenhuma_tentativa_nao_fala_de_provedor(self):
         erro = C._recusa_sem_rota([{"nome": "plantada"}], "x", tentados=[], ultimo_erro=None)
         self.assertNotIn("recebeu", erro)
         self.assertTrue(erro.startswith(C.MARCA_SEM_ROTA))
+
+    def test_chamar_llm_com_http_500_mostra_codigo_no_caminho_real(self):
+        """Ponta a ponta, offline: `_chamar_provedor` levanta HTTPError 503."""
+        import urllib.error
+        aprovada = {"nome": "MotorComChave", "id": "m1", "tipo": "openai",
+                    "base": "https://exemplo.invalido/v1", "chave": "sk-ficticia",
+                    "modelos": ["m"], "modelo": "m", "origem": "codigo"}
+
+        def _explode(p, mensagens, system):
+            raise urllib.error.HTTPError("https://exemplo.invalido/v1", 503,
+                                         "Service Unavailable", {}, None)
+
+        sem_local = types.ModuleType("motor_local")
+        sem_local.disponivel = lambda: False
+        with mock.patch.dict(os.environ, {"REBOCL_KEYLESS": ""}), \
+                mock.patch.object(C, "montar_provedores", lambda: [dict(aprovada)]), \
+                mock.patch.object(C, "_chamar_provedor", _explode), \
+                mock.patch.object(C.time, "sleep", lambda s: None), \
+                mock.patch.object(C, "ler_diagnostico", lambda: {}), \
+                mock.patch.object(C, "salvar_diagnostico", lambda d: None), \
+                mock.patch.object(C, "_ranking_exatidao", lambda: {}), \
+                mock.patch.object(C, "ordenar_por_exatidao", lambda ps: list(ps)), \
+                mock.patch.dict(sys.modules, {"rodizio": _sem_rodizio(),
+                                              "confianca": _sem_confianca(),
+                                              "motor_local": sem_local}):
+            texto, motor, erro = C.chamar_llm([{"role": "user", "content": "oi"}])
+        self.assertIsNone(texto)
+        self.assertTrue(erro.startswith(C.MARCA_CHAMOU_SEM_RESPOSTA), erro)
+        self.assertIn("HTTP 503", erro)
+        self.assertNotIn("foi recusada", erro.lower())
+        self.assertNotIn("MONTEI E ENVIEI", erro)
+        self.assertNotIn("não é possível confirmar se o provedor recebeu", erro)
+        self.assertNotIn("nada foi enviado", erro.lower())
+
+    def test_mensagem_de_falha_nao_diz_que_enviou_por_outra_rota(self):
+        nada = C._recusa_sem_rota([{"nome": "plantada"}], "x", tentados=[])
+        saida = C.mensagem_de_falha(nada)
+        self.assertIn("nenhuma rota aprovada chegou a ser chamada", saida)
+        self.assertNotIn("por outra rota", saida)
+        tentou = C._recusa_sem_rota(
+            [], "x", tentados=["A"], ultimo_erro=TimeoutError("t"),
+            tentativas=[{"nome": "A", "desfecho": "desconhecida", "detalhe": "TimeoutError"}])
+        honesta = C.mensagem_de_falha(tentou)
+        self.assertIn("Nenhuma rota aprovada deu resposta utilizável", honesta)
+        self.assertNotIn("Não respondi", honesta)
+        self.assertNotIn("reprocesse em minutos", honesta)
 
 
 class ArquivoDeRegrasProtegido(unittest.TestCase):

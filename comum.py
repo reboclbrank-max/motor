@@ -3348,13 +3348,40 @@ MARCA_SEM_ROTA = "Sem rota aprovada"
 MARCA_CHAMOU_SEM_RESPOSTA = "Rotas aprovadas chamadas"
 
 
+def codigo_http(exc):
+    """Código HTTP que veio na exceção, se veio algum. `None` quando não houve resposta."""
+    try:
+        import urllib.error as _ue
+        if isinstance(exc, _ue.HTTPError):
+            _c = int(getattr(exc, "code", 0) or 0)
+            return _c or None
+    except Exception:
+        pass
+    return None
+
+
+def detalhe_da_tentativa(exc=None, texto=None):
+    """Descrição curta e OBSERVÁVEL de uma tentativa: o código HTTP, ou o tipo do erro."""
+    if exc is not None:
+        _c = codigo_http(exc)
+        if _c:
+            return f"HTTP {_c}"
+        return f"{type(exc).__name__}: {str(exc)[:80]}"
+    if texto is not None:
+        return "" if str(texto).strip() else "resposta vazia"
+    return ""
+
+
 def desfecho_da_tentativa(exc=None, texto=None):
     """O que se pode AFIRMAR sobre uma tentativa. Três estados, sem inventar o quarto.
 
-    - "erro_http": o serviço respondeu (com erro). A requisição chegou; ele recusou.
-    - "desconhecida": tempo limite / falha de conexão. NÃO sei se o provedor recebeu —
-      negar e afirmar são as duas mentiras possíveis aqui.
-    - "vazia"/"recusa": o serviço respondeu, mas sem conteúdo utilizável.
+    - "erro_http": o serviço respondeu — com um código HTTP. O código é o que se informa;
+      NÃO se afirma que a requisição foi "recusada" nem que nada aconteceu: o código diz
+      que ele respondeu, não o que fez com o pedido.
+    - "desconhecida": tempo limite / falha de conexão. Houve TENTATIVA, e não é possível
+      confirmar se o provedor recebeu a mensagem — negar e afirmar são as duas mentiras
+      possíveis aqui.
+    - "vazia"/"recusa"/"resposta": o serviço respondeu, com ou sem conteúdo utilizável.
     """
     if exc is not None:
         try:
@@ -3384,14 +3411,20 @@ def _resumo_das_tentativas(tentativas):
         grupos.setdefault(t.get("desfecho", "desconhecida"), []).append(t)
     linhas = []
     if "erro_http" in grupos:
-        nomes = ", ".join(f"{x['nome']} ({(x.get('detalhe') or 'erro HTTP')[:40]})" for x in grupos["erro_http"][:4])
-        linhas.append(f"{len(grupos['erro_http'])} rota(s) RESPONDERAM com erro — a requisição chegou "
-                      f"ao serviço e foi recusada: {nomes}.")
+        itens = "; ".join(f"{x['nome']} → {(x.get('detalhe') or 'código HTTP não registrado')[:40]}"
+                          for x in grupos["erro_http"][:4])
+        _n = len(grupos["erro_http"])
+        linhas.append(f"{_n} rota{'s' if _n > 1 else ''} {'deram' if _n > 1 else 'deu'} "
+                      f"resposta HTTP: {itens}. "
+                      "O código é o que foi recebido; ele não diz o que o serviço fez com o "
+                      "pedido — só que ele respondeu com esse código.")
     if "desconhecida" in grupos:
-        nomes = ", ".join(f"{x['nome']} ({(x.get('detalhe') or 'sem resposta')[:40]})" for x in grupos["desconhecida"][:4])
-        linhas.append(f"{len(grupos['desconhecida'])} rota(s) SEM RESPOSTA (tempo limite/conexão): "
-                      f"{nomes}. Nesses casos NÃO SEI dizer se o provedor recebeu a mensagem — pode "
-                      f"ter recebido e não respondido.")
+        nomes = ", ".join(f"{x['nome']} ({(x.get('detalhe') or 'sem resposta')[:40]})"
+                          for x in grupos["desconhecida"][:4])
+        linhas.append(f"{len(grupos['desconhecida'])} rota(s) foram TENTADAS e não tiveram "
+                      f"resposta observável (tempo limite ou falha de conexão): {nomes}. "
+                      "Nesses casos não é possível confirmar se o provedor recebeu a mensagem — "
+                      "pode ter recebido e não respondido.")
     if "vazia" in grupos:
         linhas.append(f"{len(grupos['vazia'])} rota(s) responderam sem conteúdo utilizável.")
     if "recusa" in grupos:
@@ -3399,15 +3432,38 @@ def _resumo_das_tentativas(tentativas):
     return " ".join(linhas)
 
 
+def _o_que_posso_afirmar(tentativas):
+    """Fecha a mensagem dizendo só o que o registro sustenta — e nada sobre entrega.
+
+    A frase antiga ("eu MONTEI E ENVIEI o pedido a essas rotas, e a mais nenhuma") afirmava
+    entrega em rota que deu tempo limite. Aqui: nas que responderam, o que se afirma é o
+    código; nas sem resposta, o que se afirma é a TENTATIVA e a ignorância do resto.
+    """
+    desfechos = {t.get("desfecho") for t in (tentativas or [])}
+    if not desfechos:
+        return ""
+    partes = []
+    if desfechos & {"erro_http", "vazia", "recusa", "resposta"}:
+        partes.append("as rotas com código/estado acima responderam com o que está descrito")
+    if "desconhecida" in desfechos:
+        partes.append("nas rotas sem resposta houve tentativa e eu não consigo confirmar se o "
+                      "provedor recebeu a mensagem")
+    txt = "O que posso afirmar: " + "; ".join(partes) + "."
+    txt += (" Fora as rotas listadas, não montei pedido para nenhuma outra nesta execução — "
+            "e disso não conclua entrega: entrega só se prova onde houve resposta.")
+    return txt
+
+
 def mensagem_de_falha(erro):
     """O que o dono lê quando não há resposta. Não finge que o chat respondeu."""
     detalhe = str(erro or "janelas dos motores fechadas")
     if detalhe.startswith(MARCA_SEM_ROTA):
-        return ("🚦 **Não respondi — e não enviei sua mensagem por outra rota.**\n\n" + detalhe)
+        return ("🚦 **Não respondi — nenhuma rota aprovada chegou a ser chamada.**\n\n" + detalhe)
     if detalhe.startswith(MARCA_CHAMOU_SEM_RESPOSTA):
-        # aqui a mensagem FOI enviada (a rotas aprovadas) e ninguém respondeu: dizer outra coisa
-        # seria mentir; e o texto inteiro precisa aparecer, com o motivo da falha
-        return ("🚦 **Não consegui falar com nenhum motor aprovado agora.**\n\n" + detalhe)
+        # houve tentativa em rota aprovada e nenhuma resposta utilizável: dizer "nada foi
+        # enviado" seria mentir, e dizer "enviado" seria inventar. O texto inteiro aparece,
+        # com o que foi observado em cada tentativa.
+        return ("🚦 **Nenhuma rota aprovada deu resposta utilizável agora.**\n\n" + detalhe)
     return ("🚦 **Não consegui falar com nenhum motor agora** (" + detalhe[:140] + ").\n"
             "O IP do runner alterna janelas a cada hora — reprocesse em minutos "
             "(ou reenvie com outras palavras) que eu respondo.")
@@ -3433,13 +3489,22 @@ def _recusa_sem_rota(sem_aprovacao, motivo_local="", tentados=None, ultimo_erro=
             if _n not in unicos:
                 unicos.append(_n)
         nomes_t = ", ".join(unicos[:5]) + ("…" if len(unicos) > 5 else "")
-        motivo = f" Último erro: {str(ultimo_erro)[:160]}." if ultimo_erro else ""
         tentativa_txt = f" em {len(tentados)} tentativa(s)" if len(tentados) > len(unicos) else ""
-        resumo = _resumo_das_tentativas(tentativas) or "Nenhuma delas deu resposta utilizável."
+        resumo = _resumo_das_tentativas(tentativas) or (
+            "Não ficou registrado o desfecho de cada tentativa, então não afirmo se alguma "
+            "recebeu o pedido nem que alguma respondeu.")
+        # não repetir o que o resumo já disse (o código HTTP, ou o mesmo texto de erro)
+        _cod_u = codigo_http(ultimo_erro) if ultimo_erro is not None else None
+        _repetido = bool(_cod_u and f"HTTP {_cod_u}" in resumo) or \
+            bool(ultimo_erro is not None and str(ultimo_erro)[:40] in resumo)
+        motivo = ("" if (ultimo_erro is None or _repetido)
+                  else f" Último erro: {str(ultimo_erro)[:160]}.")
+        fecho = _o_que_posso_afirmar(tentativas) or (
+            "O que posso afirmar: houve tentativa de chamada a essas rotas; sem o desfecho "
+            "registrado, não afirmo entrega nem ausência de entrega.")
         return (f"{MARCA_CHAMOU_SEM_RESPOSTA}: chamei {len(unicos)} rota(s) aprovada(s) "
                 f"({nomes_t}){tentativa_txt}. {resumo}"
-                f"{motivo} O que posso afirmar: eu MONTEI E ENVIEI o pedido a essas rotas, e a mais "
-                f"nenhuma; o que cada uma fez com ele está descrito acima. {cauda_fora} {local} "
+                f"{motivo} {fecho} {cauda_fora} {local} "
                 "Não reenviei nada automaticamente; se quiser, peça de novo.")
     return (f"{MARCA_SEM_ROTA}: nenhuma rota aprovada chegou a ser chamada, então nada foi "
             f"enviado. {cauda_fora} {local} Para liberar rotas sem chave de propósito é preciso "
@@ -4547,7 +4612,8 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
             try:
                 texto = _chamar_provedor(p, mensagens, system)
                 tentativas.append({"nome": p.get("nome") or p.get("id"),
-                                   "desfecho": desfecho_da_tentativa(None, texto)})
+                                   "desfecho": desfecho_da_tentativa(None, texto),
+                                   "detalhe": detalhe_da_tentativa(None, texto)})
                 if texto:
                     if _parece_recusa(texto):
                         log(f"motor {p['id']} se recusou a responder; pulando para o próximo sem parar")
@@ -4582,7 +4648,7 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
                 ultimo_erro = e
                 tentativas.append({"nome": p.get("nome") or p.get("id"),
                                    "desfecho": desfecho_da_tentativa(e, None),
-                                   "detalhe": f"{type(e).__name__}: {str(e)[:80]}"})
+                                   "detalhe": detalhe_da_tentativa(e, None)})
                 log(f"motor {p['id']} falhou (passada {passada+1}, {ms} ms): {str(e)[:150]}")
                 try:
                     import rodizio as _rod

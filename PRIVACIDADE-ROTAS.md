@@ -69,16 +69,29 @@ contrato e sem fatura conhecida.
 - **Falha honesta, em três estados** (nunca a mesma frase):
   1. `Sem rota aprovada: nenhuma rota aprovada chegou a ser chamada, então nada foi enviado…`
      — com quantas rotas ficaram bloqueadas e por quê;
-  2. `Rotas aprovadas chamadas: chamei N rota(s) aprovada(s) (…) e nenhuma respondeu. Sua mensagem
-     FOI enviada a essas rotas — e a mais nenhuma…` — **não** diz "nada foi enviado";
+  2. `Rotas aprovadas chamadas: chamei N rota(s) aprovada(s) (…)` — **não** diz "nada foi enviado"
+     e **não** afirma entrega: entrega só se prova onde houve resposta;
   3. sem motor nenhum configurado: `nenhum motor configurado`.
   A frase de recusa por política aparece inteira, sem o conselho de "reprocesse em minutos".
-- **Dentro do caso 2, o desfecho é por tentativa** (não se afirma o que não se viu):
-  - `erro_http` → "RESPONDERAM com erro — a requisição chegou ao serviço e foi recusada";
-  - `desconhecida` (tempo limite / falha de conexão) → "SEM RESPOSTA … NÃO SEI dizer se o provedor
-    recebeu a mensagem — pode ter recebido e não respondido";
+- **Dentro do caso 2, o desfecho é por tentativa** (12/12/2026 — não se afirma o que não se viu):
+  - `erro_http` → informa **o código HTTP recebido** ("N rota(s) deram resposta HTTP: X → HTTP 429").
+    O código diz que o serviço **respondeu com aquele código**; a mensagem **não** afirma
+    genericamente que a requisição "foi recusada" nem que "nenhuma operação aconteceu", porque o
+    código não informa o que o serviço fez com o pedido depois de responder;
+  - `desconhecida` (tempo limite / falha de conexão) → "N rota(s) foram TENTADAS e não tiveram
+    resposta observável … não é possível confirmar se o provedor recebeu a mensagem — pode ter
+    recebido e não respondido";
   - `vazia` / `recusa` → responderam, mas sem conteúdo utilizável.
-  O que a mensagem afirma é só isto: "MONTEI E ENVIEI o pedido a essas rotas, e a mais nenhuma".
+  O fecho diz só o que o registro sustenta: "as rotas com código/estado acima responderam com o que
+  está descrito; nas rotas sem resposta houve tentativa e eu não consigo confirmar se o provedor
+  recebeu". A frase antiga ("eu MONTEI E ENVIEI o pedido a essas rotas, e a mais nenhuma") saiu:
+  **afirmava entrega em rota que deu tempo limite**. No lugar ficou o limite do registro: "fora as
+  rotas listadas, não montei pedido para nenhuma outra nesta execução — e disso não conclua entrega:
+  entrega só se prova onde houve resposta".
+- **Rota preenchida é rota tentável, não rota que responde.** Ter chave, `OPENAI_COMPAT_BASE` ou
+  endpoint no código só garante que o pedido **vai ser tentado**; o código de retorno (429, 402,
+  403, 5xx) e o tempo limite decidem o resultado. Preenchimento não é prova de disponibilidade, e
+  ausência de resposta não é prova de que nada foi executado do outro lado.
 - **`MEMORIA/regras-da-loja.md` é caminho protegido:** `escrever_remoto` recusa escrever nele (sem
   escape por variável de ambiente) e `sincronizar.py subir` **não envia** esse arquivo, mesmo que
   alguém o altere no disco. Mudar regra = decisão explícita do dono no repositório.
@@ -95,11 +108,15 @@ contrato e sem fatura conhecida.
 
 ## Impacto na disponibilidade (medido por leitura de código + testes offline)
 
+Nada aqui foi medido em produção: **produção não é comprovada** por este documento. Nomes de chave
+no workflow são intenção de configuração; só uma resposta recebida prova um motor respondendo.
+
 | situação | antes | agora |
 |---|---|---|
 | motores com chave respondendo | normal | normal (sem chave fora da fila) |
 | todos os com chave falham | descia para endpoint anônimo em silêncio | motor local; se não houver, **recusa explicada** |
 | máquina sem nenhuma chave | respondia por anônimo | recusa, salvo `REBOCL_KEYLESS=1` |
+| rota preenchida (chave/`OPENAI_COMPAT_*`) | — | pode ser **tentada**; resposta não é garantida |
 | rota vinda de memória/plantio | entrava como qualquer outra | **nunca** aprova (nem com chave) |
 | comitê (`comite_total`) | 39 motores, anônimos incluídos | só aprovados; sem aprovado, recusa |
 | geração de imagem | Pollinations (sem chave) | **recusa** por padrão (é rota sem chave) |
