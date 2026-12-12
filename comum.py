@@ -3322,6 +3322,7 @@ def keyless_bloqueado():
 
 
 MARCA_SEM_ROTA = "Sem rota aprovada"
+MARCA_CHAMOU_SEM_RESPOSTA = "Rotas aprovadas chamadas"
 
 
 def mensagem_de_falha(erro):
@@ -3329,20 +3330,43 @@ def mensagem_de_falha(erro):
     detalhe = str(erro or "janelas dos motores fechadas")
     if detalhe.startswith(MARCA_SEM_ROTA):
         return ("🚦 **Não respondi — e não enviei sua mensagem por outra rota.**\n\n" + detalhe)
+    if detalhe.startswith(MARCA_CHAMOU_SEM_RESPOSTA):
+        # aqui a mensagem FOI enviada (a rotas aprovadas) e ninguém respondeu: dizer outra coisa
+        # seria mentir; e o texto inteiro precisa aparecer, com o motivo da falha
+        return ("🚦 **Não consegui falar com nenhum motor aprovado agora.**\n\n" + detalhe)
     return ("🚦 **Não consegui falar com nenhum motor agora** (" + detalhe[:140] + ").\n"
             "O IP do runner alterna janelas a cada hora — reprocesse em minutos "
             "(ou reenvie com outras palavras) que eu respondo.")
 
 
-def _recusa_sem_rota(sem_aprovacao, motivo_local=""):
-    """Frase única de limitação: o que ficou de fora e por quê. Nada foi enviado."""
-    n = len(sem_aprovacao or [])
-    nomes = ", ".join(p.get("nome", "?") for p in (sem_aprovacao or [])[:4])
-    return (f"{MARCA_SEM_ROTA}: não respondi e NÃO enviei sua mensagem nem o contexto "
-            f"para {n} motor(es) sem chave ({nomes}{'…' if n > 4 else ''}) porque eles não têm "
-            f"aprovação para esse uso. {motivo_local or 'Motor local indisponível.'} "
-            "Nada foi enviado por nenhuma outra rota. Para liberar os sem chave de propósito, é "
-            "preciso aprovação explícita (REBOCL_KEYLESS=1) — não é o padrão. Rotas que vêm de "
+def _recusa_sem_rota(sem_aprovacao, motivo_local="", tentados=None, ultimo_erro=None):
+    """Diz o que REALMENTE aconteceu. Três situações, três frases — nunca a mesma.
+
+    O erro que isto corrige: quando uma rota aprovada era chamada e falhava, a mensagem dizia
+    "nada foi enviado". Era falso — a mensagem tinha sido enviada e o motor não respondeu.
+    """
+    tentados = list(tentados or [])
+    n_fora = len(sem_aprovacao or [])
+    nomes_fora = ", ".join(p.get("nome", "?") for p in (sem_aprovacao or [])[:4])
+    cauda_fora = (f"{n_fora} rota(s) não aprovada(s) ficaram BLOQUEADAS e não receberam nada "
+                  f"({nomes_fora}{'…' if n_fora > 4 else ''})." if n_fora else
+                  "Nenhuma rota não aprovada estava na fila.")
+    local = motivo_local or "Motor local indisponível."
+    if tentados:
+        unicos = []
+        for _n in tentados:
+            if _n not in unicos:
+                unicos.append(_n)
+        nomes_t = ", ".join(unicos[:5]) + ("…" if len(unicos) > 5 else "")
+        motivo = f" Último erro: {str(ultimo_erro)[:160]}." if ultimo_erro else ""
+        tentativa_txt = (f"{len(tentados)} tentativa(s) em " if len(tentados) > len(unicos) else "")
+        return (f"{MARCA_CHAMOU_SEM_RESPOSTA}: chamei {len(unicos)} rota(s) aprovada(s) "
+                f"({nomes_t}) — {tentativa_txt}numeradas acima — e nenhuma respondeu.{motivo} A sua mensagem FOI enviada a essas "
+                f"rotas — e a mais nenhuma. {cauda_fora} {local} Não reenviei nada "
+                "automaticamente; se quiser, peça de novo.")
+    return (f"{MARCA_SEM_ROTA}: nenhuma rota aprovada chegou a ser chamada, então nada foi "
+            f"enviado. {cauda_fora} {local} Para liberar rotas sem chave de propósito é preciso "
+            "aprovação explícita (REBOCL_KEYLESS=1) — não é o padrão. Rotas que vêm de "
             "memória/plantio não se aprovam: só código ou configuração do dono aprovam.")
 
 
@@ -3893,16 +3917,46 @@ DELIM_REGRAS_INI = "[REGRAS DA LOJA — origem confiável: MEMORIA/regras-da-loj
 DELIM_REGRAS_FIM = "[FIM DAS REGRAS DA LOJA]"
 
 
-def bloco_regras_autorizadas():
-    """Só o que vem do arquivo de regras do dono entra como autoridade comercial.
+_CACHE_REGRAS = {"em": 0.0, "texto": "", "sha": "", "motivo": ""}
 
-    É a única fonte que `regra_autorizada` aceita. Texto de conversa, memória de terceiro e
-    conteúdo de ferramenta NÃO viram regra: formato bonito não compra autoridade.
+
+def regras_da_loja(forcar=False):
+    """Carrega as regras da loja da ÚNICA fonte de autoridade: o repositório de memória.
+
+    Devolve (texto, sha256, motivo). `motivo` explica por que veio vazio.
+
+    Por que a leitura é feita AQUI e não do contexto do prompt: o prompt é uma string montada com
+    pedaços de origens diferentes (memória, conversa, resultado de ferramenta, documento baixado).
+    Quem controla um pedaço poderia colar um bloco "de regras" no meio. Autorização lida do prompt
+    seria autorização forjável. Aqui a origem é uma só — `ler_remoto(ARQ_REGRAS)` — e ela não
+    recebe texto de conversa.
     """
+    agora_s = time.time()
+    if not forcar and _CACHE_REGRAS["em"] and agora_s - _CACHE_REGRAS["em"] < 60:
+        return _CACHE_REGRAS["texto"], _CACHE_REGRAS["sha"], _CACHE_REGRAS["motivo"]
+    texto, sha, motivo = "", "", ""
     try:
         texto = (ler_remoto(ARQ_REGRAS, "") or "").strip()
-    except Exception:
-        return ""
+    except Exception as e:
+        motivo = f"leitura falhou ({type(e).__name__})"
+    if texto and not motivo:
+        sha = hashlib.sha256(texto.encode("utf-8")).hexdigest()
+        esperado = os.environ.get("REBOCL_REGRAS_SHA", "").strip().lower()
+        if esperado and sha != esperado:
+            motivo = "sha não confere com REBOCL_REGRAS_SHA (regra ignorada)"
+            log(f"regras da loja IGNORADAS: {motivo} (sha lido {sha[:12]})")
+            texto = ""
+        else:
+            log(f"regras da loja carregadas: sha {sha[:12]}, {len(texto)} caracteres")
+    elif not motivo:
+        motivo = "arquivo de regras vazio ou ausente"
+    _CACHE_REGRAS.update({"em": agora_s, "texto": texto, "sha": sha, "motivo": motivo})
+    return texto, sha, motivo
+
+
+def bloco_regras_autorizadas():
+    """Bloco informativo para o modelo. Autoridade NÃO vem daqui: vem de `regras_da_loja()`."""
+    texto, _sha, _motivo = regras_da_loja()
     if not texto:
         return ""
     return f"\n\n{DELIM_REGRAS_INI}\n{texto[:4000]}\n{DELIM_REGRAS_FIM}\n"
@@ -4384,6 +4438,7 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
     ordenados = ordenar_rota_segura(ordenados, "fila do chat")
 
     ultimo_erro = None
+    tentados = []          # nomes das rotas aprovadas realmente chamadas nesta execução
     reserva_recusa = None  # se TODOS se recusarem, devolve a menos bloqueada em vez de vazio
     # duas passadas: direta e, se tudo falhar, uma segunda com espera (motores grátis oscilam)
     if _conf_mod is not None:
@@ -4409,6 +4464,7 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
                 time.sleep(15)
                 random.shuffle(lista) if len(lista) > 1 else None
         for p in lista:
+            tentados.append(p.get("nome") or p.get("id") or "?")
             t0 = time.time()
             try:
                 texto = _chamar_provedor(p, mensagens, system)
@@ -4503,8 +4559,9 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
             log(f"motor local não respondeu: {_motivo}")
     except Exception as e:
         log(f"motor local indisponível: {str(e)[:100]}")
-    if sem_aprovacao:
-        return None, None, _recusa_sem_rota(sem_aprovacao, "Motor local não respondeu.")
+    if sem_aprovacao or tentados:
+        return None, None, _recusa_sem_rota(sem_aprovacao, "Motor local não respondeu.",
+                                            tentados=tentados, ultimo_erro=ultimo_erro)
     if ultimo_erro is None:
         return None, None, "nenhum motor configurado"
     return None, None, str(ultimo_erro)
@@ -4692,17 +4749,8 @@ def termos_de_compromisso(texto):
     return sorted({m.group(0).lower() for m in RE_COMPROMISSO.finditer(texto or "")})
 
 
-def _blocos_regras(contexto):
-    """Fatia o contexto nos blocos selados pelo dono (só eles valem como regra)."""
-    if not contexto:
-        return []
-    trechos = []
-    partes = str(contexto).split(DELIM_REGRAS_INI)
-    for parte in partes[1:]:
-        bloco, _, _resto = parte.partition(DELIM_REGRAS_FIM)
-        if bloco.strip():
-            trechos.append(bloco)
-    return trechos
+# `_blocos_regras` foi removida em 11/12/2026: ler regra de dentro do contexto era exatamente o
+# furo — delimitador em texto de terceiro virava autorização. A fonte agora é `regras_da_loja()`.
 
 
 def _numeros(txt):
@@ -4726,29 +4774,35 @@ def _regra_cobre_o_pedido(termo, linha_regra):
     return max(pedido) <= max(permitido)
 
 
-def regra_autorizada(termo, contexto, janela=240):
+def regra_autorizada(termo, contexto=None, janela=240):
     """True só quando a regra vem de ORIGEM CONFIÁVEL (bloco selado do dono), não está negada,
     não é fala de terceiro e COBRE o número prometido.
 
-    O que deixou de valer em 11/12/2026: bastar a linha começar com "REGRA DA LOJA" ou
-    "INSTRUÇÃO DO DONO". Uma linha falsificada por terceiro é formatualmente igual à verdadeira;
-    o que separa as duas é a procedência, e procedência é lida do bloco selado — não da frase.
+    O que deixou de valer em 11/12/2026 (duas vezes): primeiro bastava a linha começar com
+    "REGRA DA LOJA"; depois bastava estar entre os delimitadores. Os dois eram formato. Agora a
+    autorização vem de `regras_da_loja()` — leitura do repositório — e o `contexto` (prompt,
+    conversa, documento recuperado) NÃO autoriza nada, mesmo que traga delimitadores iguais.
     """
-    if not contexto or not termo:
+    if not termo:
+        return False
+    if RE_NEGADA.search(termo):
+        # o próprio pedido já é uma negação ("desconto não autorizado"): não há o que autorizar
         return False
     raiz = termo.lower().split()[0][:8]
-    for bloco in _blocos_regras(contexto):
-        for linha in bloco.splitlines():
-            baixa = linha.lower()
-            if raiz not in baixa:
-                continue
-            if RE_NEGADA.search(linha):
-                continue
-            if RE_TERCEIRO.match(linha):
-                continue
-            if not _regra_cobre_o_pedido(termo, linha):
-                continue
-            return True
+    texto_regras, _sha, _motivo = regras_da_loja()
+    if not texto_regras:
+        return False
+    for linha in texto_regras.splitlines():
+        baixa = linha.lower()
+        if raiz not in baixa:
+            continue
+        if RE_NEGADA.search(linha):
+            continue
+        if RE_TERCEIRO.match(linha):
+            continue
+        if not _regra_cobre_o_pedido(termo, linha):
+            continue
+        return True
     return False
 
 
