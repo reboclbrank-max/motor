@@ -77,7 +77,8 @@ LINKS = {
 
 # ---------------------------------------------------------------- http básico
 def _http(metodo, url, dados=None, headers=None, tipo="json", timeout=60):
-    cab = {"User-Agent": "rebocl-piloto/1.0"}
+    # UA neutro: nenhum serviço usado aqui exige identificação de projeto
+    cab = {"User-Agent": os.environ.get("REBOCL_UA_BOT", "").strip() or "Mozilla/5.0"}
     if headers:
         cab.update(headers)
     corpo = None
