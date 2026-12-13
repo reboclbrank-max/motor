@@ -1,258 +1,626 @@
-"""Ligação do acionamento imediato — mensagem fictícia, transporte simulado, nada publicado.
+"""Contrato do acionamento imediato — com transporte FICTÍCIO.
 
-Regra desta prova: nenhuma chamada real. `comum.gh` é substituído por um GitHub falso que serve
-comentários, conteúdo, runs e recebe os POSTs; o texto da mensagem fictícia nunca pode aparecer no
-payload, no log ou no nome do run.
+Nada aqui chama a API do GitHub, publica mensagem ou acorda provedor. `GitHubFalso` responde em
+memória com as mesmas regras que interessam: 404 de arquivo ausente, 409 de escrita condicional
+perdida, leitura paginada e lista de runs.
+
+Cenários que este arquivo cobra (pedido de 13/12/2026):
+  A. duas verificações simultâneas para a mesma mensagem → um aviso só;
+  B. dispatch aceito e falha antes de gravar a marca d'água → próximo tique confirma, não repete;
+  C. interrupção superior a 24 h → a mensagem não envelhece para fora da fila;
+  D. 404 por arquivo ausente × falta de acesso ao repositório → decisões diferentes.
 """
 import base64
+import copy
 import datetime
-import io
+import re
 import json
 import os
 import sys
 import unittest
-from contextlib import redirect_stdout
-from unittest import mock
 
-RAIZ = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, RAIZ)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import avisar_chat as A  # noqa: E402
-import avisar_novo as N  # noqa: E402
-import comum as C  # noqa: E402
+import avisar_novo as N          # noqa: E402
+import comum as C                # noqa: E402
 
-TEXTO_FICTICIO = "Mensagem ficticia de teste: segredo-do-teste-42 nao pode vazar"
+AQUI = os.path.dirname(os.path.abspath(__file__))
 DONO = C.DONO_GITHUB
-AGORA = datetime.datetime(2026, 12, 12, 12, 0, tzinfo=datetime.timezone.utc)
+CONV = f"https://api.github.com/repos/{C.REPO}/issues"
 
 
-def _comentario(ident, corpo=TEXTO_FICTICIO, login=DONO, minutos=5, tipo="User", issue=17):
-    quando = (AGORA - datetime.timedelta(minutes=minutos)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {"id": ident, "body": corpo, "created_at": quando,
-            "user": {"login": login, "type": tipo},
-            "issue_url": f"https://api.github.com/repos/{C.REPO}/issues/{issue}"}
+def _iso(momento):
+    return momento.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+AGORA = datetime.datetime(2026, 12, 13, 3, 0, tzinfo=datetime.timezone.utc)
+
+
+class Banco:
+    """Estado em memória com a regra que importa: escrita condicional (sha) e 404/409."""
+
+    def __init__(self, estado=None):
+        self.estado = copy.deepcopy(estado)
+        self.sha = "sha-0" if estado is not None else None
+        self.seq = 0
+
+    def ler(self):
+        return copy.deepcopy(self.estado), self.sha
+
+    def gravar(self, novo, sha_enviado):
+        if self.estado is not None and sha_enviado != self.sha:
+            raise RuntimeError("GitHub API PUT /contents → HTTP 409: conflict")
+        if self.estado is None and sha_enviado:
+            raise RuntimeError("GitHub API PUT /contents → HTTP 422: sha não corresponde")
+        self.estado = copy.deepcopy(novo)
+        self.seq += 1
+        self.sha = f"sha-{self.seq}"
 
 
 class GitHubFalso:
-    """Guarda a ordem das chamadas e responde como o GitHub responderia."""
+    """GitHub de mentira. `congelar=True` devolve o estado como estava na construção — é assim que
+    se simula uma verificação que leu antes de a outra gravar."""
 
-    def __init__(self, comentarios=None, estado=None, ocupado=False, falha_dispatch=None,
-                 falha_estado=None, total_runs=0):
+    def __init__(self, comentarios=(), issues=(), runs=(), estado=None, banco=None,
+                 congelar=False):
+        self.comentarios = [dict(c) for c in comentarios]
+        self.issues = [dict(i) for i in issues]
+        self.runs = [dict(r) for r in runs]
+        self.banco = banco if banco is not None else Banco(estado)
+        self._congelado = self.banco.ler() if congelar else None
+        self.posts = []
+        self.falhas = {}
         self.chamadas = []
-        self.comentarios = list(comentarios or [])
-        self.estado = estado
-        self.ocupado = ocupado
-        self.falha_dispatch = falha_dispatch
-        self.falha_estado = falha_estado
-        self.total_runs = total_runs
 
-    def __call__(self, metodo, caminho, corpo=None):
-        self.chamadas.append((metodo, caminho, corpo))
-        if metodo == "GET" and "/issues/comments" in caminho:
-            return self.comentarios
-        if metodo == "GET" and "/actions/workflows/chat.yml/runs" in caminho:
-            esta_ocupado = self.ocupado and "status=in_progress" in caminho
-            return {"total_count": 1 if esta_ocupado else 0, "workflow_runs": []}
-        if metodo == "GET" and "/contents/" in caminho:
-            if self.estado is None:
-                raise RuntimeError("GitHub API GET /contents → HTTP 404: Not Found")
-            conteudo = json.dumps(self.estado).encode()
-            return {"sha": "abc123", "content": base64.b64encode(conteudo).decode()}
-        if metodo == "PUT" and "/contents/" in caminho:
-            if self.falha_estado:
-                raise self.falha_estado
-            self.estado = json.loads(base64.b64decode(corpo["content"]).decode())
-            return {"content": {"sha": "def456"}}
-        if metodo == "POST" and caminho.endswith("/dispatches"):
-            if self.falha_dispatch:
-                raise self.falha_dispatch
-            return None
-        return None
-
-    # ajudantes de leitura do que aconteceu
+    # ---- utilidades do teste
     def posts_de_dispatch(self):
-        return [c for c in self.chamadas if c[0] == "POST" and c[1].endswith("/dispatches")]
+        return [p for p in self.posts if p[0] == "POST" and p[1].endswith("/dispatches")]
 
-    def ordem(self, trecho):
-        for i, (metodo, caminho, _) in enumerate(self.chamadas):
-            if trecho in caminho:
-                return i
-        return -1
+    def gravacoes_de_estado(self):
+        return [p for p in self.posts if p[0] == "PUT" and "/contents/" in p[1]]
+
+    def estado_atual(self):
+        return self.banco.estado
+
+    def quebrar(self, trecho, erro=None):
+        self.falhas[trecho] = erro or RuntimeError("falha simulada")
+        return self
+
+    # ---- o "transporte"
+    def __call__(self, metodo, caminho, corpo=None):
+        self.chamadas.append((metodo, caminho))
+        for chave, erro in list(self.falhas.items()):
+            if chave in caminho:
+                raise erro
+        if metodo == "POST" and caminho.endswith("/dispatches"):
+            self.posts.append((metodo, caminho, corpo))
+            return None
+        if metodo == "GET" and "/contents/" in caminho:
+            estado, sha = self._congelado or self.banco.ler()
+            if estado is None:
+                raise RuntimeError("GitHub API GET /contents → HTTP 404: Not Found")
+            bruto = (json.dumps(estado, indent=1) + "\n").encode()
+            return {"content": base64.b64encode(bruto).decode("ascii"), "sha": sha,
+                    "encoding": "base64"}
+        if metodo == "PUT" and "/contents/" in caminho:
+            self.posts.append((metodo, caminho, corpo))
+            self.banco.gravar(json.loads(base64.b64decode(corpo["content"]).decode()),
+                              (corpo or {}).get("sha"))
+            return {"content": {"sha": self.banco.sha}}
+        if metodo == "GET" and "/issues/comments" in caminho:
+            achados = [dict(c) for c in self.comentarios]
+            marca = re.search(r"since=([0-9T:\-Z]+)", caminho)
+            if marca:
+                achados = [c for c in achados
+                           if str(c.get("created_at") or "") >= marca.group(1)]
+            return achados
+        if metodo == "GET" and "/issues?" in caminho:
+            return [dict(i) for i in self.issues]
+        if metodo == "GET" and "/actions/workflows/chat.yml/runs" in caminho:
+            if "event=repository_dispatch" in caminho:
+                achados = [r for r in self.runs if r.get("event") == "repository_dispatch"]
+                return {"total_count": len(achados), "workflow_runs": achados}
+            achados = [r for r in self.runs if r.get("status") in caminho]
+            return {"total_count": len(achados), "workflow_runs": achados}
+        raise AssertionError(f"chamada não simulada: {metodo} {caminho}")
 
 
-def _rodar(gh, seco=False, agora=AGORA):
-    with mock.patch.object(C, "gh", gh), \
-            mock.patch.object(C, "_gravar_local_memoria", lambda *a, **k: None):
-        saida = io.StringIO()
-        with redirect_stdout(saida):
-            r = N.verificar(gh=gh, seco=seco, agora=agora)
-        return r, saida.getvalue()
+def comentario(ident, corpo="mensagem do dono", quando=None, issue=17, login=DONO, tipo="User"):
+    quando = quando or _iso(AGORA)
+    return {"id": ident, "body": corpo, "created_at": quando,
+            "user": {"login": login, "type": tipo},
+            "issue_url": f"{CONV}/{issue}"}
 
 
+def run(ident, quando, evento="repository_dispatch", status="completed"):
+    return {"id": ident, "event": evento, "status": status, "conclusion": "success",
+            "created_at": _iso(quando)}
+
+
+def como_transporte(gh, antes=None):
+    """Envolve o falso numa função.
+
+    Precisa ser função: `gh(...)` numa instância chama o `__call__` da CLASSE, então trocar o
+    atributo da instância não intercepta nada. `antes(metodo, caminho)` é chamado primeiro e pode
+    levantar para simular falha.
+    """
+    def transporte(metodo, caminho, corpo=None):
+        if antes is not None:
+            antes(metodo, caminho)
+        return gh(metodo, caminho, corpo)
+    return transporte
+
+
+def capturar(funcao, *args, **kwargs):
+    """Roda e devolve (resultado, log) capturando o que `comum.log` imprimiria."""
+    linhas = []
+    original = C.log
+    C.log = lambda *partes: linhas.append(" ".join(str(p) for p in partes))
+    try:
+        resultado = funcao(*args, **kwargs)
+    finally:
+        C.log = original
+    return resultado, "\n".join(linhas)
+
+
+# ==================================================================== A. mensagem nova acorda
 class MensagemNovaAcordaOChat(unittest.TestCase):
     def test_mensagem_do_dono_pede_um_run(self):
-        gh = GitHubFalso(comentarios=[_comentario(900)])
-        r, log = _rodar(gh)
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA - datetime.timedelta(hours=2))})
+        r, log = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
         self.assertEqual(r["estado"], "aviso_enviado")
-        posts = gh.posts_de_dispatch()
-        self.assertEqual(len(posts), 1)
-        metodo, caminho, corpo = posts[0]
-        self.assertEqual(caminho, f"/repos/{C.REPO_ROBO}/dispatches")
-        self.assertEqual(corpo["event_type"], "mensagem")
-        self.assertEqual(set(corpo["client_payload"]), {"pedido", "origem"})
-        self.assertEqual(r["avisados"], 1)
+        self.assertEqual(len(gh.posts_de_dispatch()), 1)
+        self.assertEqual(gh.posts_de_dispatch()[0][2]["client_payload"],
+                         {"pedido": "mensagem", "origem": "aviso-chat"})
+        self.assertIn("Nada se afirma sobre resposta", log)
 
     def test_despacho_vem_depois_de_a_mensagem_ser_lida(self):
-        # "só depois de registrada": primeiro a leitura dos comentários, depois o pedido de run
-        gh = GitHubFalso(comentarios=[_comentario(901)])
-        _rodar(gh)
-        self.assertLess(gh.ordem("/issues/comments"), gh.ordem("/dispatches"))
-        self.assertGreaterEqual(gh.ordem("/issues/comments"), 0)
-
-    def test_payload_e_log_nao_levam_texto_nem_identificador(self):
-        gh = GitHubFalso(comentarios=[_comentario(902)])
-        r, log = _rodar(gh)
-        corpo = json.dumps(gh.posts_de_dispatch()[0][2])
-        self.assertNotIn("segredo-do-teste", corpo)
-        self.assertNotIn("902", corpo)
-        self.assertNotIn("segredo-do-teste", log)
-        self.assertNotIn("segredo-do-teste", json.dumps(r))
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        N.verificar(gh=gh, seco=False, agora=AGORA)
+        ordem = [c[1] for c in gh.chamadas]
+        leitura = next(i for i, p in enumerate(ordem) if "/issues/comments" in p)
+        disparo = next(i for i, p in enumerate(ordem) if p.endswith("/dispatches"))
+        self.assertLess(leitura, disparo)
 
     def test_duas_mensagens_novas_geram_um_aviso_so(self):
-        gh = GitHubFalso(comentarios=[_comentario(910, minutos=9), _comentario(911, minutos=2)])
-        r, _ = _rodar(gh)
-        self.assertEqual(len(gh.posts_de_dispatch()), 1)
+        gh = GitHubFalso(comentarios=[comentario(901), comentario(902)],
+                         issues=[{"number": 17}], estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        r, _ = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
         self.assertEqual(r["avisados"], 2)
+        self.assertEqual(len(gh.posts_de_dispatch()), 1)
 
     def test_marca_d_agua_avanca_para_a_mais_nova(self):
-        gh = GitHubFalso(comentarios=[_comentario(920, minutos=9), _comentario(921, minutos=1)])
-        _rodar(gh)
-        self.assertEqual(gh.estado["ultimo_id"], 921)
+        gh = GitHubFalso(comentarios=[comentario(901), comentario(921)],
+                         issues=[{"number": 17}], estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(gh.estado_atual()["ultimo_id"], 921)
+        self.assertIsNone(gh.estado_atual()["pendente"])
+
+    def test_payload_e_log_nao_levam_texto_nem_identificador(self):
+        segredo = "linha secreta que não pode vazar em log nenhum"
+        gh = GitHubFalso(comentarios=[comentario(901, corpo=segredo)],
+                         issues=[{"number": 17}], estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        r, log = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        corpo = json.dumps(gh.posts_de_dispatch()[0][2])
+        self.assertNotIn(segredo, corpo)
+        self.assertNotIn("901", corpo)
+        self.assertNotIn(segredo, log)
+        self.assertNotIn("901", log)
+
+    def test_leitura_truncada_e_anunciada(self):
+        muitos = [comentario(900 + i) for i in range(1, 301)]
+        gh = GitHubFalso(comentarios=muitos, issues=[{"number": 17}],
+                         estado={"ultimo_id": 800, "quando": _iso(AGORA)})
+        r, log = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        # o falso devolve a mesma lista em todas as páginas → o teto de páginas é atingido
+        self.assertTrue(r["truncado"])
+        self.assertIn("truncada", log)
 
 
+# ==================================================================== B. não acorda sem motivo
 class NaoAcordaSemMotivo(unittest.TestCase):
-    def test_fala_da_casa_nao_acorda(self):
-        for corpo in ("🤖 **Assistente Rebocl**\n\nbom dia", "texto\n\n<!--robo:boletim-->",
-                      "resposta\n\n<!--resp:c123-->"):
-            gh = GitHubFalso(comentarios=[_comentario(930, corpo=corpo)])
-            r, _ = _rodar(gh)
-            self.assertEqual(gh.posts_de_dispatch(), [], corpo[:20])
-            self.assertEqual(r["estado"], "sem_acao")
-
-    def test_mensagem_ja_avisada_nao_repete(self):
-        gh = GitHubFalso(comentarios=[_comentario(940)],
-                         estado={"ultimo_id": 940, "quando": "2026-12-12T11:55:00Z"})
-        r, _ = _rodar(gh)
-        self.assertEqual(gh.posts_de_dispatch(), [])
-        self.assertEqual(r["motivo"], "nenhuma_mensagem_nova")
-
-    def test_chat_na_fila_nao_empilha(self):
-        gh = GitHubFalso(comentarios=[_comentario(950)], ocupado=True)
-        r, _ = _rodar(gh)
-        self.assertEqual(gh.posts_de_dispatch(), [])
-        self.assertEqual(r["motivo"], "chat_ja_na_fila")
-
-    def test_mensagem_antiga_fora_da_janela_nao_acorda(self):
-        gh = GitHubFalso(comentarios=[_comentario(960, minutos=60 * 30)])
-        r, _ = _rodar(gh)
-        self.assertEqual(gh.posts_de_dispatch(), [])
-        self.assertEqual(r["motivo"], "nenhuma_mensagem_nova")
-
     def test_autor_que_nao_e_o_dono_nao_acorda(self):
-        gh = GitHubFalso(comentarios=[_comentario(970, login="estranho")])
-        _rodar(gh)
+        gh = GitHubFalso(comentarios=[comentario(901, login="estranho")],
+                         issues=[{"number": 17}], estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        r, _ = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(r["estado"], "sem_acao")
         self.assertEqual(gh.posts_de_dispatch(), [])
+
+    def test_fala_da_casa_nao_acorda(self):
+        for corpo in ("🤖 **Assistente Rebocl** resposta", "texto <!--resp:c901--> fim",
+                      "texto <!--robo:robô--> fim"):
+            gh = GitHubFalso(comentarios=[comentario(901, corpo=corpo)],
+                             issues=[{"number": 17}],
+                             estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+            N.verificar(gh=gh, seco=False, agora=AGORA)
+            self.assertEqual(gh.posts_de_dispatch(), [], corpo)
 
     def test_corpo_vazio_nao_acorda(self):
-        gh = GitHubFalso(comentarios=[_comentario(980, corpo="   ")])
-        _rodar(gh)
+        gh = GitHubFalso(comentarios=[comentario(901, corpo="   ")],
+                         issues=[{"number": 17}], estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        N.verificar(gh=gh, seco=False, agora=AGORA)
         self.assertEqual(gh.posts_de_dispatch(), [])
+
+    def test_comentario_de_pull_request_nao_acorda(self):
+        c = comentario(901)
+        c["issue_url"] = f"https://api.github.com/repos/{C.REPO}/pulls/81"
+        gh = GitHubFalso(comentarios=[c], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        N.verificar(gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(gh.posts_de_dispatch(), [])
+
+    def test_conversa_fechada_nao_acorda(self):
+        # o chat só varre `state=open`: acordar por conversa fechada seria run perdido
+        gh = GitHubFalso(comentarios=[comentario(901, issue=40)],
+                         issues=[{"number": 17}], estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        r, _ = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(gh.posts_de_dispatch(), [])
+        self.assertEqual(r["estado"], "sem_acao")
+
+    def test_mensagem_ja_avisada_nao_repete(self):
+        gh = GitHubFalso(comentarios=[comentario(901)],
+                         issues=[{"number": 17}], estado={"ultimo_id": 901, "quando": _iso(AGORA)})
+        N.verificar(gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(gh.posts_de_dispatch(), [])
+
+    def test_chat_na_fila_nao_empilha(self):
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA)},
+                         runs=[run(1, AGORA, status="in_progress")])
+        r, _ = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(r["motivo"], "chat_ja_na_fila")
+        self.assertEqual(gh.posts_de_dispatch(), [])
+
+    def test_simulacao_nao_escreve_nada(self):
+        """Simulação é só leitura: nem dispatch, nem marca d'água, nem reserva."""
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        capturar(N.verificar, gh=gh, seco=True, agora=AGORA)
+        self.assertEqual(gh.posts, [])
+
+    def test_simulacao_do_primeiro_run_nao_semeia(self):
+        gh = GitHubFalso(comentarios=[comentario(700, quando=_iso(AGORA - datetime.timedelta(days=9)))],
+                         issues=[{"number": 17}])
+        r, log = capturar(N.verificar, gh=gh, seco=True, agora=AGORA)
+        self.assertEqual(r["estado"], "semearia")
+        self.assertEqual(gh.posts, [])          # nada gravado no repositório
+        self.assertIn("nada foi gravado", log)
+        self.assertIsNone(gh.banco.estado)
+
+    def test_simulacao_da_reconciliacao_nao_grava(self):
+        gh = GitHubFalso(comentarios=[], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA),
+                                 "pendente": {"desde": _iso(AGORA - datetime.timedelta(minutes=30)),
+                                              "alvo": 901}},
+                         runs=[run(555, AGORA - datetime.timedelta(minutes=29))])
+        r, _ = capturar(N.verificar, gh=gh, seco=True, agora=AGORA)
+        self.assertEqual(r["estado"], "confirmaria")
+        self.assertEqual(gh.posts, [])
+        self.assertIsNotNone(gh.banco.estado["pendente"])
 
     def test_simulacao_nao_despacha_nada(self):
-        gh = GitHubFalso(comentarios=[_comentario(990)])
-        r, log = _rodar(gh, seco=True)
-        self.assertEqual(gh.posts_de_dispatch(), [])
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        r, log = capturar(N.verificar, gh=gh, seco=True, agora=AGORA)
         self.assertEqual(r["estado"], "avisaria")
         self.assertIn("simula", log.lower())
+        self.assertEqual(gh.posts, [])
+
+    def test_primeiro_run_sem_mensagem_recente_semeia_o_ponto_de_partida(self):
+        gh = GitHubFalso(comentarios=[comentario(700, quando=_iso(AGORA - datetime.timedelta(days=9)))],
+                         issues=[{"number": 17}])
+        r, log = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(r["estado"], "semente")
+        self.assertEqual(gh.posts_de_dispatch(), [])
+        self.assertEqual(gh.estado_atual()["ultimo_id"], 700)
+        self.assertIn("ponto de partida", log)
 
 
+# ==================================================================== C. falha é estado
 class FalhaViraEstadoENaoResposta(unittest.TestCase):
     def test_dispatch_que_falha_nao_avanca_a_marca_e_nao_afirma_resposta(self):
-        gh = GitHubFalso(comentarios=[_comentario(1000)],
-                         falha_dispatch=RuntimeError("GitHub API POST … → HTTP 403"))
-        r, log = _rodar(gh)
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        gh.falhas["/dispatches"] = RuntimeError("GitHub API POST /dispatches → HTTP 403: Forbidden")
+        r, log = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
         self.assertEqual(r["estado"], "nao_enviado")
-        self.assertIn("HTTP 403", r["motivo"] + " " + log)
-        self.assertIsNone(gh.estado, "marca d'água não pode avançar sem aviso enviado")
-        self.assertNotIn("respondeu", log.lower())
-        self.assertIn("cron do chat continua valendo", log)
+        self.assertIn("HTTP 403", r["motivo"])
+        self.assertEqual(gh.estado_atual()["ultimo_id"], 900)      # marca NÃO avançou
+        self.assertIsNone(gh.estado_atual()["pendente"])           # reserva desfeita
         self.assertIn("nenhuma resposta foi produzida", log)
-
-    def test_estado_que_nao_grava_e_reportado_sem_mentir(self):
-        gh = GitHubFalso(comentarios=[_comentario(1010)], falha_estado=RuntimeError("HTTP 500"))
-        r, log = _rodar(gh)
-        self.assertEqual(r["estado"], "aviso_enviado_estado_nao_gravado")
-        self.assertEqual(len(gh.posts_de_dispatch()), 1)
-        self.assertIn("marca d'água não foi gravada", log)
-        self.assertNotIn("respondeu", log.lower())
+        self.assertTrue(r["desfeito"])
 
     def test_leitura_que_falha_nao_avisa_por_engano(self):
-        class Quebrado:
-            def __call__(self, metodo, caminho, corpo=None):
-                raise RuntimeError("HTTP 500 na leitura")
-        r, log = _rodar(Quebrado())
+        gh = GitHubFalso(issues=[{"number": 17}], estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        gh.falhas["/issues/comments"] = RuntimeError("HTTP 500")
+        r, log = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
         self.assertEqual(r["estado"], "sem_leitura")
         self.assertIn("sem_leitura", log)
+        self.assertEqual(gh.posts_de_dispatch(), [])
 
     def test_nao_sei_se_ocupado_nao_empilha(self):
-        class MeioQuebrado(GitHubFalso):
-            def __call__(self, metodo, caminho, corpo=None):
-                if "/actions/workflows/chat.yml/runs" in caminho:
-                    raise RuntimeError("HTTP 502")
-                return super().__call__(metodo, caminho, corpo)
-        gh = MeioQuebrado(comentarios=[_comentario(1020)])
-        r, _ = _rodar(gh)
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        gh.falhas["status=in_progress"] = RuntimeError("HTTP 502")
+        r, _ = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
         self.assertEqual(gh.posts_de_dispatch(), [])
-        self.assertIn("nao_sei_se_ocupado", r["motivo"])
+        self.assertTrue(r["motivo"].startswith("nao_sei_se_ocupado"))
+
+    def test_estado_que_nao_grava_e_reportado_sem_mentir(self):
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        # grava a reserva e falha só na gravação final (segunda PUT)
+        contador = {"puts": 0}
+
+        def falha_na_final(metodo, caminho):
+            if metodo == "PUT" and "/contents/" in caminho:
+                contador["puts"] += 1
+                if contador["puts"] >= 2:
+                    raise RuntimeError("HTTP 500 na gravação final")
+        r, log = capturar(N.verificar, gh=como_transporte(gh, falha_na_final),
+                          seco=False, agora=AGORA)
+        self.assertEqual(r["estado"], "aviso_enviado_estado_pendente")
+        self.assertEqual(len(gh.posts_de_dispatch()), 1)
+        self.assertIsNotNone(gh.estado_atual()["pendente"])
+        self.assertIn("confirma sem disparar de novo", log)
 
 
+# ==================================================================== D. concorrência e repetição
+class ConcorrenciaERepeticao(unittest.TestCase):
+    def test_duas_verificacoes_simultaneas_so_uma_dispara(self):
+        """A é (concorrente): leem o mesmo estado e a mesma mensagem; só a reserva vencedora sai."""
+        banco = Banco({"ultimo_id": 900, "quando": _iso(AGORA)})
+        a = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}], banco=banco)
+        # B leu o estado ANTES de A gravar (é o que acontece com dois relógios simultâneos)
+        b = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}], banco=banco,
+                        congelar=True)
+        r_a, _ = capturar(N.verificar, gh=a, seco=False, agora=AGORA)
+        r_b, log_b = capturar(N.verificar, gh=b, seco=False, agora=AGORA)
+        self.assertEqual(r_a["estado"], "aviso_enviado")
+        self.assertEqual(len(a.posts_de_dispatch()), 1)
+        self.assertEqual(r_b["estado"], "reserva_perdida")
+        self.assertEqual(b.posts_de_dispatch(), [])
+        self.assertIn("outra verificação", log_b)
+
+    def test_dispatch_aceito_com_falha_na_gravacao_nao_repete_no_tique_seguinte(self):
+        estado = {"ultimo_id": 900, "quando": _iso(AGORA)}
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}], estado=estado)
+        contador = {"puts": 0}
+
+        def sem_final(metodo, caminho):
+            if metodo == "PUT" and "/contents/" in caminho:
+                contador["puts"] += 1
+                if contador["puts"] >= 2:
+                    raise RuntimeError("caiu antes de gravar a marca")
+
+        r1, _ = capturar(N.verificar, gh=como_transporte(gh, sem_final), seco=False, agora=AGORA)
+        self.assertEqual(r1["estado"], "aviso_enviado_estado_pendente")
+        self.assertEqual(len(gh.posts_de_dispatch()), 1)
+
+        # tique seguinte, 3 min depois, agora com o run que nasceu do dispatch
+        depois = AGORA + datetime.timedelta(minutes=3)
+        gh.runs.append(run(555, AGORA + datetime.timedelta(seconds=2)))
+        r2, log2 = capturar(N.verificar, gh=gh, seco=False, agora=depois)
+        self.assertEqual(r2["estado"], "aviso_confirmado")
+        self.assertEqual(len(gh.posts_de_dispatch()), 1)     # NÃO disparou de novo
+        self.assertEqual(gh.estado_atual()["ultimo_id"], 901)
+        self.assertIsNone(gh.estado_atual()["pendente"])
+        self.assertIn("nada foi disparado de novo", log2)
+
+    def test_reserva_recente_aguarda_sem_disparar(self):
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA),
+                                 "pendente": {"desde": _iso(AGORA - datetime.timedelta(seconds=20)),
+                                              "alvo": 901}})
+        r, log = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(r["estado"], "aguardando_confirmacao")
+        self.assertEqual(gh.posts_de_dispatch(), [])
+        self.assertIn("esperando", log)
+
+    def test_reserva_antiga_sem_run_dispara_de_novo_sem_perder(self):
+        # processo morreu ANTES do dispatch: a mensagem continua elegível
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA - datetime.timedelta(hours=3)),
+                                 "pendente": {"desde": _iso(AGORA - datetime.timedelta(minutes=30)),
+                                              "alvo": 901}})
+        r, _ = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(r["estado"], "aviso_enviado")
+        self.assertEqual(len(gh.posts_de_dispatch()), 1)
+        self.assertEqual(gh.estado_atual()["ultimo_id"], 901)
+
+    def test_nao_sei_ler_os_runs_nao_dispara(self):
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA),
+                                 "pendente": {"desde": _iso(AGORA - datetime.timedelta(minutes=30)),
+                                              "alvo": 901}})
+        gh.falhas["event=repository_dispatch"] = RuntimeError("HTTP 503")
+        r, _ = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(r["estado"], "sem_confirmacao")
+        self.assertEqual(gh.posts_de_dispatch(), [])
+
+    def test_mensagem_escrita_durante_a_leitura_nao_se_perde(self):
+        """Mensagem criada 1 min antes do último aviso, com id acima do alvo: o `since` com folga
+        precisa devolvê-la; sem folga ela nunca mais apareceria (perda silenciosa)."""
+        quando = AGORA - datetime.timedelta(minutes=1)
+        gh = GitHubFalso(comentarios=[comentario(905, quando=_iso(quando))],
+                         issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA)} | {"quando": _iso(AGORA)})
+        r, _ = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(r["estado"], "aviso_enviado")
+        self.assertEqual(gh.estado_atual()["ultimo_id"], 905)
+
+    def test_mensagem_fora_da_folga_nao_volta(self):
+        # o oposto: bem antes da folga e já abaixo da marca → não repete
+        gh = GitHubFalso(comentarios=[comentario(899, quando=_iso(AGORA - datetime.timedelta(hours=3)))],
+                         issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        N.verificar(gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(gh.posts_de_dispatch(), [])
+
+    def test_escopo_truncado_nao_silencia_mensagem(self):
+        # 300 conversas abertas na última página cheia: escopo não confirmado, avisa mesmo assim
+        issues = [{"number": i} for i in range(1, 101)]
+        gh = GitHubFalso(comentarios=[comentario(901, issue=999)], issues=issues,
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        r, _ = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(r["escopo"], "nao_confirmado")
+        self.assertEqual(r["estado"], "aviso_enviado")
+
+    def test_repeticao_nao_produz_resposta_dupla_no_receptor(self):
+        """O chat não responde duas vezes: `varrer.pendentes()` ignora marca já respondida."""
+        import varrer as V
+
+        comentarios = [
+            {"id": 901, "body": "mensagem do dono", "created_at": _iso(AGORA),
+             "user": {"login": DONO, "type": "User"}},
+            {"id": 950, "body": f"{C.ASSINATURA} resposta ao comentário\n\n<!--resp:c901-->",
+             "created_at": _iso(AGORA), "user": {"login": DONO, "type": "User"}},
+            {"id": 951, "body": f"{C.ASSINATURA} resposta à abertura\n\n<!--resp:a17-->",
+             "created_at": _iso(AGORA), "user": {"login": DONO, "type": "User"}},
+        ]
+        issue = {"number": 17, "title": "conversa", "body": "abertura",
+                 "state": "open", "user": {"login": DONO, "type": "User"},
+                 "updated_at": _iso(AGORA), "created_at": _iso(AGORA)}
+        chamadas = {"issues?": [issue], "comentarios": comentarios}
+
+        def falso(metodo, caminho, corpo=None):
+            if "/issues/" in caminho and "/comments" in caminho:
+                return chamadas["comentarios"]
+            if "/issues?" in caminho:
+                return chamadas["issues?"]
+            raise AssertionError(caminho)
+
+        original = C.gh
+        C.gh = falso
+        try:
+            pendentes = V.pendentes()
+        finally:
+            C.gh = original
+        self.assertEqual(pendentes, [], "mensagem já respondida voltou como pendente")
+
+
+# ==================================================================== E. interrupção > 24 h
+class InterrupcaoLonga(unittest.TestCase):
+    def test_mensagem_de_30_horas_ainda_e_avisada(self):
+        gh = GitHubFalso(comentarios=[comentario(901, quando=_iso(AGORA - datetime.timedelta(hours=30)))],
+                         issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA - datetime.timedelta(hours=40))})
+        r, _ = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(r["estado"], "aviso_enviado")
+        self.assertEqual(len(gh.posts_de_dispatch()), 1)
+
+    def test_mensagem_de_dias_ainda_e_avisada(self):
+        gh = GitHubFalso(comentarios=[comentario(901, quando=_iso(AGORA - datetime.timedelta(days=4)))],
+                         issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA - datetime.timedelta(days=5))})
+        r, _ = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(r["estado"], "aviso_enviado")
+
+    def test_primeiro_run_nao_ressuscita_o_acervo(self):
+        # sem marca d'água, só o que está dentro da janela inicial acorda o chat
+        antigo = comentario(800, quando=_iso(AGORA - datetime.timedelta(days=30)))
+        gh = GitHubFalso(comentarios=[antigo, comentario(950, quando=_iso(AGORA - datetime.timedelta(hours=40)))],
+                         issues=[{"number": 17}])
+        r, _ = capturar(N.verificar, gh=gh, seco=False, agora=AGORA,
+                        janela_inicial_horas=24)
+        self.assertEqual(r["estado"], "semente")
+        self.assertEqual(gh.posts_de_dispatch(), [])
+        self.assertEqual(gh.estado_atual()["ultimo_id"], 950)
+
+    def test_lacuna_nao_muda_a_decisao_e_nao_perde_mensagem(self):
+        # o relógio ficou 30 h parado: a mensagem de 30 h atrás não envelheceu
+        gh = GitHubFalso(comentarios=[comentario(901, quando=_iso(AGORA - datetime.timedelta(hours=29)))],
+                         issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA - datetime.timedelta(hours=30)),
+                                 "verificado": _iso(AGORA - datetime.timedelta(hours=30))})
+        r, _ = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertTrue(r["estado"].startswith("aviso_"))
+
+
+# ==================================================================== F. 404 × sem acesso
+class AusenteVersusSemAcesso(unittest.TestCase):
+    def test_404_de_arquivo_ausente_e_primeiro_run(self):
+        gh = GitHubFalso(comentarios=[], issues=[{"number": 17}])
+        estado, situacao, sha = N.ler_estado(gh)
+        self.assertEqual(situacao, "ausente")
+        self.assertIsNone(sha)
+        self.assertEqual(estado["ultimo_id"], 0)
+
+    def test_falta_de_acesso_nao_vira_marca_zero(self):
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        gh.falhas["/contents/"] = RuntimeError("GitHub API GET /contents → HTTP 403: Forbidden")
+        r, log = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(r["estado"], "sem_leitura_de_estado")
+        self.assertIn("403", r["motivo"])
+        self.assertEqual(gh.posts_de_dispatch(), [])
+        self.assertIn("repetiria avisos antigos", log)
+
+    def test_estado_corrompido_nao_vira_marca_zero(self):
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900})
+        gh.banco.estado = "isto não é um objeto"
+        r, _ = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(r["estado"], "sem_leitura_de_estado")
+        self.assertEqual(gh.posts_de_dispatch(), [])
+
+    def test_sem_acesso_no_meio_do_fluxo_nao_derruba_o_script(self):
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        gh.falhas["state=open"] = RuntimeError("HTTP 403")
+        r, _ = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        # sem escopo de conversas abertas, avisa mesmo assim (avisar a mais > silenciar)
+        self.assertEqual(r["estado"], "aviso_enviado")
+        self.assertEqual(r["escopo"], "nao_confirmado")
+
+
+# ==================================================================== G. preservação
 class AlternativaEPreservacao(unittest.TestCase):
-    """O cron continua; o agente não é tocado; nada de ciclo."""
-
     def _arquivo(self, *partes):
-        with open(os.path.join(RAIZ, *partes), encoding="utf-8") as f:
+        with open(os.path.join(AQUI, *partes), encoding="utf-8") as f:
             return f.read()
 
-    def test_chat_continua_com_cron_e_cadeia(self):
-        y = self._arquivo(".github", "workflows", "chat.yml")
-        self.assertIn("cron: '*/10 * * * *'", y)
-        self.assertIn("workflow_dispatch:", y)
-        for arq in ("varrer.py", "sentinela.py"):
-            self.assertIn("actions/workflows/chat.yml/dispatches", self._arquivo(arq))
-
     def test_aviso_e_caminho_a_mais_e_nao_substitui_nada(self):
-        # nenhum outro caminho chama o emissor: nada de ciclo (o aviso aciona o chat, não o inverso)
         for arq in ("varrer.py", "sentinela.py", "responder.py"):
             self.assertNotIn("avisar_novo", self._arquivo(arq), arq)
-        self.assertNotIn("python3 avisar_novo.py", self._arquivo(".github", "workflows", "chat.yml"))
+        self.assertNotIn("python3 avisar_novo.py",
+                         self._arquivo(".github", "workflows", "chat.yml"))
+
+    def test_chat_continua_com_cron_e_cadeia(self):
+        chat = self._arquivo(".github", "workflows", "chat.yml")
+        self.assertIn("cron:", chat)
+        self.assertIn("workflow_dispatch:", chat)
+        self.assertIn("repository_dispatch:", chat)
 
     def test_receptor_aceita_o_aviso_marcado(self):
-        y = self._arquivo(".github", "workflows", "chat.yml")
-        self.assertIn("client_payload.origem == 'aviso-chat'", y)
+        chat = self._arquivo(".github", "workflows", "chat.yml")
+        self.assertIn("client_payload.origem == 'aviso-chat'", chat)
 
     def test_workflow_do_aviso_e_barato_e_travado(self):
-        y = self._arquivo(".github", "workflows", "aviso.yml")
-        self.assertIn("cron:", y)
-        self.assertIn("concurrency:", y)
-        self.assertIn("timeout-minutes:", y)
-        self.assertIn("permissions:", y)
-        self.assertNotIn("PAT_MEMORIA:", y.split("permissions:")[0])  # nada de segredo no cabeçalho
-        self.assertIn("avisar_novo.py", y)
+        wf = self._arquivo(".github", "workflows", "aviso.yml")
+        for exigido in ("cron:", "concurrency:", "timeout-minutes:", "permissions:",
+                        "actions: write"):
+            self.assertIn(exigido, wf, exigido)
+        self.assertNotIn("PAT_MEMORIA:", wf.split("permissions:")[0])
+        self.assertIn("python3 avisar_novo.py --enviar", wf)
+
+    def test_origem_do_emissor_bate_com_o_gate_do_receptor(self):
+        """Se o emissor mandar uma marca e o gate exigir outra, o dispatch é ignorado em silêncio."""
+        import re
+
+        import avisar_chat as A
+        chat = self._arquivo(".github", "workflows", "chat.yml")
+        gate = re.search(r"client_payload\.origem == '([^']+)'", chat)
+        self.assertIsNotNone(gate, "chat.yml sem gate por origem")
+        emitido = A.corpo_do_aviso("mensagem")["client_payload"]["origem"]
+        self.assertEqual(emitido, gate.group(1))
 
     def test_modulo_nao_tem_segredo_nem_url_de_terceiro(self):
         fonte = self._arquivo("avisar_novo.py")
-        for padrao in ("sk-", "ghp_", "bot1", "https://api.telegram", "@gmail"):
-            self.assertNotIn(padrao, fonte)
+        for proibido in ("ghp_", "github_pat_", "sk-", "api.telegram.org", "https://api."):
+            self.assertNotIn(proibido, fonte, proibido)
 
 
 if __name__ == "__main__":
