@@ -85,11 +85,39 @@ def _instante(texto):
         return None
 
 
+_REGRA_DO_CONSUMIDOR = None
+
+
+def _regra_do_consumidor():
+    """A classificação de fala da casa que o PRÓPRIO chat usa (`varrer._do_robo`).
+
+    Medido em 13/12/2026: um turno autônomo antigo (`🌅 **Turno autônomo …`, publicado com o login
+    do dono e **sem** a marca invisível) passaria pelo filtro local e acordaria o chat para nada.
+    Import preguiçoso: se o módulo do consumidor não estiver disponível, vale a regra local.
+    """
+    global _REGRA_DO_CONSUMIDOR
+    if _REGRA_DO_CONSUMIDOR is None:
+        try:
+            import varrer as V
+            _REGRA_DO_CONSUMIDOR = getattr(V, "_do_robo", False)
+        except Exception:  # noqa: BLE001
+            _REGRA_DO_CONSUMIDOR = False
+    return _REGRA_DO_CONSUMIDOR
+
+
 def da_casa(corpo):
     """Fala da própria casa (robô publicando com o mesmo login do dono) não é mensagem."""
     texto = (corpo or "").lstrip()
-    return (texto.startswith("🤖") or C.MARCA_DO_ROBO in texto
-            or any(m in texto for m in MARCA_CASA))
+    if (texto.startswith("🤖") or C.MARCA_DO_ROBO in texto
+            or any(m in texto for m in MARCA_CASA)):
+        return True
+    regra = _regra_do_consumidor()
+    if callable(regra):
+        try:
+            return bool(regra(corpo))
+        except Exception:  # noqa: BLE001
+            return False
+    return False
 
 
 def _do_dono(usuario):
@@ -152,21 +180,63 @@ def decidir(comentarios, estado, chat_ocupado=False, agora=None, abertas=None,
 
 # ------------------------------------------------------------------ estado (marca d'água)
 
+def _resumo(erro, limite=80):
+    return C.sem_segredo(str(erro), limite)
+
+
+def acesso_ao_repositorio(gh=None):
+    """Prova que o token vê o repositório E a pasta da memória, no ref certo.
+
+    POR QUE: a API responde **404** tanto para "arquivo não existe" quanto para "repositório
+    invisível para este token". Tratar 404 isolado como "marca ausente" transformaria falta de
+    acesso em primeiro run — e primeiro run pode disparar aviso em cima de acervo antigo. Aqui a
+    ausência só é aceita depois de duas provas: o repositório responde com o nome esperado e a
+    listagem de `MEMORIA` abre.
+
+    Devolve (True, ref, {nome: sha}) ou (False, motivo, None).
+    """
+    gh = gh or C.gh
+    try:
+        repo = gh("GET", f"/repos/{C.REPO}")
+    except Exception as e:  # noqa: BLE001
+        return False, "repositorio_" + _resumo(e), None
+    if not isinstance(repo, dict) or \
+            str(repo.get("full_name") or "").strip().lower() != C.REPO.strip().lower():
+        return False, "repositorio_inesperado", None
+    ref = str(repo.get("default_branch") or "main")
+    try:
+        pasta = gh("GET", f"/repos/{C.REPO}/contents/MEMORIA?ref={ref}")
+    except Exception as e:  # noqa: BLE001
+        return False, "pasta_memoria_" + _resumo(e), None
+    if not isinstance(pasta, list):
+        return False, "pasta_memoria_ilegivel", None
+    nomes = {str(item.get("name")): item.get("sha") for item in pasta if isinstance(item, dict)}
+    return True, ref, nomes
+
+
 def ler_estado(gh=None):
     """Lê a marca d'água e diz o que aconteceu: ("ok" | "ausente" | "sem_acesso").
 
-    Distinguir 404 de falta de acesso é o ponto: 404 é primeiro run; 403/401/erro de rede é
-    "não sei" — e "não sei" nunca pode virar marca zero, senão avisos antigos se repetem.
+    A ordem é deliberada: **primeiro** acesso (repositório + pasta), **depois** o arquivo.
+    404 só vira "ausente" quando a listagem da pasta, lida com o mesmo token e o mesmo ref, não
+    traz o arquivo. Qualquer outra coisa é "não sei" — e "não sei" nunca vira marca zero.
     """
     gh = gh or C.gh
     vazio = {"ultimo_id": 0, "quando": "", "pendente": None, "verificado": ""}
+    nome = ARQ_ESTADO.rsplit("/", 1)[-1]
+    ok, ref, listados = acesso_ao_repositorio(gh)
+    if not ok:
+        return None, "sem_acesso:" + str(ref), None
     try:
-        info = gh("GET", f"/repos/{C.REPO}/contents/{ARQ_ESTADO}")
+        info = gh("GET", f"/repos/{C.REPO}/contents/{ARQ_ESTADO}?ref={ref}")
     except Exception as e:  # noqa: BLE001
         texto = str(e)
         if "404" in texto:
+            if nome in listados:
+                # a pasta lista o arquivo e o GET não abre: não é ausência, é leitura que falhou
+                return None, "sem_acesso:404_com_arquivo_listado", None
             return dict(vazio), "ausente", None
-        return None, "sem_acesso:" + C.sem_segredo(texto, 80), None
+        return None, "sem_acesso:arquivo_" + _resumo(texto), None
     if not isinstance(info, dict) or not info.get("content"):
         return None, "sem_acesso:conteudo_ilegivel", (info or {}).get("sha")
     try:
@@ -314,7 +384,7 @@ def verificar(gh=None, seco=True, agora=None, janela_inicial_horas=None):
     janela = JANELA_INICIAL_HORAS if janela_inicial_horas is None else janela_inicial_horas
     saida = {"seco": bool(seco), "estado": "sem_acao", "motivo": "", "avisados": 0,
              "destino": A.destino(), "truncado": False, "reconciliacao": "",
-             "escopo": "confirmado"}
+             "escopo": "confirmado", "fora_da_janela": 0}
 
     estado, situacao, sha = ler_estado(gh)
     if situacao.startswith("sem_acesso"):
@@ -390,6 +460,15 @@ def verificar(gh=None, seco=True, agora=None, janela_inicial_horas=None):
         # Primeiro run sem nada recente: semeia a marca com o teto já lido, para não acordar o
         # chat pelo acervo antigo depois. Não avisa ninguém; só fixa o ponto de partida.
         if primeira_vez and motivo == "nenhuma_mensagem_nova" and comentarios:
+            # A janela inicial de 24 h deixa mensagens mais antigas de fora do AVISO. Elas não se
+            # perdem (a fila do chat é independente e não tem janela), mas o número tem que sair
+            # no log: silêncio aqui viraria "nada pendente" quando há.
+            fora = [c for c in comentarios
+                    if _do_dono(c.get("user")) and conversa_de(c) is not None
+                    and (abertas is None or conversa_de(c) in abertas)
+                    and str(c.get("body") or "").strip() and not da_casa(c.get("body"))
+                    and int(c.get("id") or 0) > int(estado.get("ultimo_id") or 0)]
+            saida["fora_da_janela"] = len(fora)
             if seco:
                 saida.update(estado="semearia", motivo="ponto_de_partida_seria_fixado")
                 relatar(saida)
@@ -489,10 +568,11 @@ def relatar(r):
         extra += " · escopo de conversas abertas não confirmado (avisei por comentário)"
     if estado == "aviso_enviado":
         C.log(f"aviso pedido: {r['avisados']} mensagem(ns) nova(s) → run do chat solicitado "
-              f"(evento mensagem, destino {r['destino']}). Nada se afirma sobre resposta.{extra}")
+              f"(evento mensagem, destino {r['destino']}). PEDIDO ACEITO PELA API NÃO É MENSAGEM "
+              f"RESPONDIDA: o run ainda vai começar, e o que ele fizer não é observado aqui.{extra}")
     elif estado == "aviso_confirmado":
         C.log("reserva anterior confirmada: o run do chat já tinha sido pedido — nada foi "
-              "disparado de novo (marca d'água fechada).")
+              "disparado de novo (marca d'água fechada). Run existente NÃO prova resposta.")
     elif estado == "aguardando_confirmacao":
         C.log("reserva recente: esperando o run aparecer para confirmar — nada foi disparado.")
     elif estado == "sem_confirmacao":
@@ -513,12 +593,16 @@ def relatar(r):
     elif estado == "avisaria":
         C.log(f"simulação: {r['avisados']} mensagem(ns) nova(s) — usaria --enviar para pedir o run{extra}")
     elif estado == "semearia":
-        C.log("simulação: fixaria o ponto de partida na marca d'água — nada foi gravado.")
+        C.log(f"simulação: fixaria o ponto de partida na marca d'água — nada foi gravado. "
+              f"A janela inicial de 24 h deixaria {r.get('fora_da_janela', 0)} mensagem(ns) do "
+              f"dono de fora do aviso (elas seguem pendentes para o cron do chat).")
     elif estado == "confirmaria":
         C.log("simulação: a reserva pendente seria confirmada — nada foi gravado.")
     elif estado == "semente":
-        C.log("primeiro run sem mensagem recente: ponto de partida fixado na marca d'água "
-              "(acervo antigo não acorda o chat).")
+        C.log(f"primeiro run sem mensagem recente: ponto de partida fixado na marca d'água "
+              f"(acervo antigo não acorda o chat). A janela inicial de 24 h deixou "
+              f"{r.get('fora_da_janela', 0)} mensagem(ns) do dono de fora DESTE aviso — elas "
+              f"continuam pendentes para o cron do chat, que não tem janela.")
     elif estado == "sem_leitura":
         C.log(f"sem aviso (sem_leitura: {r['motivo']}) — o cron do chat continua valendo")
     elif estado == "sem_leitura_de_estado":
