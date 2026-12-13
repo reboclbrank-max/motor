@@ -766,13 +766,16 @@ class AlternativaEPreservacao(unittest.TestCase):
         self.assertIn("'sentinela (vigia e auto-cura)'", wf)
 
     def test_pega_carona_nao_cria_ciclo(self):
-        """Se o aviso escutasse o chat, seria ciclo: chat → aviso → chat."""
-        import yaml
-        wf = yaml.safe_load(self._arquivo(".github", "workflows", "aviso.yml"))
-        gatilhos = wf.get(True) or wf.get("on")
-        nomes = (gatilhos.get("workflow_run") or {}).get("workflows") or []
+        """Se o aviso escutasse o chat, seria ciclo: chat → aviso → chat.
+
+        Sem `yaml` de propósito: o runner de CI não tem PyYAML, e contrato offline não instala nada.
+        """
+        texto = self._arquivo(".github", "workflows", "aviso.yml")
+        bloco = texto.split("workflow_run:", 1)[1].split("workflow_dispatch:", 1)[0]
+        nomes = re.findall(r"^\s+- '([^']+)'", bloco, re.M)
         self.assertNotIn("chat (motor público)", nomes)
         self.assertNotIn("aviso (mensagem nova → chat)", nomes)
+        self.assertTrue(nomes, "workflow_run sem lista de workflows")
         for nome in nomes:
             self.assertNotIn("testes", nome)     # nada de caminho vindo de pull_request
 
