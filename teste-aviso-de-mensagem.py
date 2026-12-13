@@ -62,11 +62,16 @@ class GitHubFalso:
     se simula uma verificação que leu antes de a outra gravar."""
 
     def __init__(self, comentarios=(), issues=(), runs=(), estado=None, banco=None,
-                 congelar=False):
+                 congelar=False, repo_visivel=True, pasta_visivel=True, ref="main",
+                 arquivo_listado=False):
         self.comentarios = [dict(c) for c in comentarios]
         self.issues = [dict(i) for i in issues]
         self.runs = [dict(r) for r in runs]
         self.banco = banco if banco is not None else Banco(estado)
+        self.repo_visivel = repo_visivel
+        self.pasta_visivel = pasta_visivel
+        self.ref = ref
+        self.arquivo_listado = arquivo_listado
         self._congelado = self.banco.ler() if congelar else None
         self.posts = []
         self.falhas = {}
@@ -95,6 +100,17 @@ class GitHubFalso:
         if metodo == "POST" and caminho.endswith("/dispatches"):
             self.posts.append((metodo, caminho, corpo))
             return None
+        if metodo == "GET" and caminho.rstrip("/").endswith("/" + C.REPO):
+            if not self.repo_visivel:
+                raise RuntimeError("GitHub API GET /repos → HTTP 404: Not Found")
+            return {"full_name": C.REPO, "default_branch": self.ref}
+        if metodo == "GET" and "/contents/MEMORIA?ref=" in caminho:
+            if not self.pasta_visivel:
+                raise RuntimeError("GitHub API GET /contents/MEMORIA → HTTP 404: Not Found")
+            itens = [{"name": "saude.md", "sha": "sha-saude"}]
+            if self.banco.estado is not None or self.arquivo_listado:
+                itens.append({"name": N.ARQ_ESTADO.rsplit("/", 1)[-1], "sha": self.banco.sha})
+            return itens
         if metodo == "GET" and "/contents/" in caminho:
             estado, sha = self._congelado or self.banco.ler()
             if estado is None:
@@ -173,7 +189,7 @@ class MensagemNovaAcordaOChat(unittest.TestCase):
         self.assertEqual(len(gh.posts_de_dispatch()), 1)
         self.assertEqual(gh.posts_de_dispatch()[0][2]["client_payload"],
                          {"pedido": "mensagem", "origem": "aviso-chat"})
-        self.assertIn("Nada se afirma sobre resposta", log)
+        self.assertIn("NÃO É MENSAGEM RESPONDIDA", log)
 
     def test_despacho_vem_depois_de_a_mensagem_ser_lida(self):
         gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
@@ -230,7 +246,10 @@ class NaoAcordaSemMotivo(unittest.TestCase):
 
     def test_fala_da_casa_nao_acorda(self):
         for corpo in ("🤖 **Assistente Rebocl** resposta", "texto <!--resp:c901--> fim",
-                      "texto <!--robo:robô--> fim"):
+                      "texto <!--robo:robô--> fim",
+                      # turno autônomo antigo: login do dono, sem marca invisível
+                      "🌅 **Turno autônomo 02/11**\n\n**Missão de hoje:** cuidar da casa\n"
+                      "_(🤖 eu acordei sozinha hoje · 06:12)_"):
             gh = GitHubFalso(comentarios=[comentario(901, corpo=corpo)],
                              issues=[{"number": 17}],
                              estado={"ultimo_id": 900, "quando": _iso(AGORA)})
@@ -468,6 +487,60 @@ class ConcorrenciaERepeticao(unittest.TestCase):
         self.assertEqual(r["escopo"], "nao_confirmado")
         self.assertEqual(r["estado"], "aviso_enviado")
 
+    def test_duas_execucoes_do_consumidor_antes_da_marca_veem_a_mesma_mensagem(self):
+        """O consumidor NÃO tem trava própria: sua dedupe é ler-e-depois-agir.
+
+        Duas execuções que leiam antes de qualquer marca publicada veem a mesma pendência — é por
+        isso que a serialização tem de vir do workflow (`concurrency`), não do código do chat.
+        Este teste existe para que ninguém confunda o teste sequencial com prova de concorrência.
+        """
+        import responder as R
+        import varrer as V
+
+        comentarios = [{"id": 901, "body": "mensagem do dono", "created_at": _iso(AGORA),
+                        "user": {"login": DONO, "type": "User"}}]
+        issue = {"number": 17, "title": "conversa", "body": "abertura", "state": "open",
+                 "user": {"login": DONO, "type": "User"},
+                 "updated_at": _iso(AGORA), "created_at": _iso(AGORA)}
+
+        def falso(metodo, caminho, corpo=None):
+            if "/issues/" in caminho and "/comments" in caminho:
+                return [dict(c) for c in comentarios]
+            if "/issues?" in caminho:
+                return [issue]
+            raise AssertionError(caminho)
+
+        original_gh = C.gh
+        original_ver = getattr(C, "comentarios_da_conversa_verificados", None)
+        C.gh = falso
+        if original_ver is not None:
+            C.comentarios_da_conversa_verificados = lambda n: [dict(c) for c in comentarios]
+        try:
+            primeira = V.pendentes()
+            segunda = V.pendentes()          # segunda execução, ainda sem marca publicada
+            duplicavel = [R.ja_respondida(17, "c901"), R.ja_respondida(17, "c901")]
+        finally:
+            C.gh = original_gh
+            if original_ver is not None:
+                C.comentarios_da_conversa_verificados = original_ver
+        self.assertTrue(primeira and segunda, "sem marca, as duas leem a mensagem")
+        self.assertEqual(duplicavel, [False, False],
+                         "sem marca, as duas respondem: a trava não está no código do chat")
+
+    def test_a_serializacao_vem_do_concurrency_do_workflow(self):
+        chat = self._arquivo(".github", "workflows", "chat.yml") if hasattr(self, "_arquivo") \
+            else open(os.path.join(AQUI, ".github", "workflows", "chat.yml"), encoding="utf-8").read()
+        self.assertIn("concurrency:", chat)
+        self.assertIn("group: motor-chat", chat)
+        self.assertIn("cancel-in-progress: false", chat)
+
+    def test_outbox_daria_trava_de_escrita_mas_esta_desligado(self):
+        """O caminho de publicação idempotente existe; hoje é opt-in e nenhum workflow o liga."""
+        chat = open(os.path.join(AQUI, ".github", "workflows", "chat.yml"), encoding="utf-8").read()
+        self.assertNotIn("REBOCL_OUTBOX_COMENTARIOS", chat)
+        fonte = open(os.path.join(AQUI, "responder.py"), encoding="utf-8").read()
+        self.assertIn('REBOCL_OUTBOX_COMENTARIOS") == "1"', fonte)
+
     def test_repeticao_nao_produz_resposta_dupla_no_receptor(self):
         """O chat não responde duas vezes: `varrer.pendentes()` ignora marca já respondida."""
         import varrer as V
@@ -541,6 +614,47 @@ class InterrupcaoLonga(unittest.TestCase):
 
 # ==================================================================== F. 404 × sem acesso
 class AusenteVersusSemAcesso(unittest.TestCase):
+    def test_404_com_repositorio_invisivel_nao_e_ausencia(self):
+        # mesmo token, repositório invisível → a API devolve 404; não pode virar "marca zero"
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         repo_visivel=False)
+        r, log = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(r["estado"], "sem_leitura_de_estado")
+        self.assertIn("repositorio", r["motivo"])
+        self.assertIsNone(gh.banco.estado)          # nada foi gravado: marca não reiniciada
+        self.assertEqual(gh.posts_de_dispatch(), [])
+
+    def test_404_com_pasta_invisivel_nao_e_ausencia(self):
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         pasta_visivel=False)
+        estado, situacao, _ = N.ler_estado(gh)
+        self.assertIsNone(estado)
+        self.assertTrue(situacao.startswith("sem_acesso"))
+
+    def test_404_com_arquivo_listado_mas_ilegivel_nao_e_ausencia(self):
+        # a pasta lista o arquivo e o GET falha: é leitura quebrada, não marca ausente
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA)}, arquivo_listado=True)
+        gh.falhas["/contents/MEMORIA/aviso-chat.json"] = RuntimeError("HTTP 404")
+        r, _ = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(r["estado"], "sem_leitura_de_estado")
+        self.assertIn("404_com_arquivo_listado", r["motivo"])
+        self.assertEqual(gh.posts_de_dispatch(), [])
+
+    def test_ausencia_confirmada_pela_listagem_vira_primeiro_run(self):
+        gh = GitHubFalso(comentarios=[], issues=[{"number": 17}])     # pasta ok, arquivo fora
+        estado, situacao, sha = N.ler_estado(gh)
+        self.assertEqual(situacao, "ausente")
+        self.assertEqual(estado["ultimo_id"], 0)
+
+    def test_leitura_de_estado_usa_o_ref_padrao(self):
+        gh = GitHubFalso(comentarios=[], issues=[{"number": 17}], ref="main")
+        N.ler_estado(gh)
+        alvos = [c for c in gh.chamadas if "/contents/" in c[1]]
+        self.assertTrue(alvos)
+        for _, caminho in alvos:
+            self.assertIn("?ref=main", caminho)
+
     def test_404_de_arquivo_ausente_e_primeiro_run(self):
         gh = GitHubFalso(comentarios=[], issues=[{"number": 17}])
         estado, situacao, sha = N.ler_estado(gh)
@@ -582,6 +696,28 @@ class AlternativaEPreservacao(unittest.TestCase):
         with open(os.path.join(AQUI, *partes), encoding="utf-8") as f:
             return f.read()
 
+    def test_classificacao_de_fala_da_casa_igual_a_do_consumidor(self):
+        """O aviso não pode ter opinião própria sobre o que é fala da casa: usa a do chat."""
+        import varrer as V
+        amostras = ["mensagem de verdade do dono, pedindo algo",
+                    "🤖 **Assistente Rebocl**\n\nresposta",
+                    "🌅 **Turno autônomo 02/11**\n\n**Missão de hoje:** x\n"
+                    "_(🤖 eu acordei sozinha hoje · 06:12)_",
+                    "🌙 **Sonho da noite** de ontem",
+                    "texto qualquer com <!--robo:reboc--> no fim"]
+        for corpo in amostras:
+            self.assertEqual(N.da_casa(corpo), V._do_robo(corpo), corpo[:40])
+
+    def test_janela_inicial_conta_o_que_ficou_de_fora(self):
+        antigas = [comentario(700 + i, quando=_iso(AGORA - datetime.timedelta(days=10 + i)))
+                   for i in range(3)]
+        gh = GitHubFalso(comentarios=antigas, issues=[{"number": 17}])
+        r, log = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertEqual(r["estado"], "semente")
+        self.assertEqual(r["fora_da_janela"], 3)
+        self.assertIn("3 mensagem(ns) do dono de fora", log)
+        self.assertIn("cron do chat, que não tem janela", log)
+
     def test_aviso_e_caminho_a_mais_e_nao_substitui_nada(self):
         for arq in ("varrer.py", "sentinela.py", "responder.py"):
             self.assertNotIn("avisar_novo", self._arquivo(arq), arq)
@@ -616,6 +752,12 @@ class AlternativaEPreservacao(unittest.TestCase):
         self.assertIsNotNone(gate, "chat.yml sem gate por origem")
         emitido = A.corpo_do_aviso("mensagem")["client_payload"]["origem"]
         self.assertEqual(emitido, gate.group(1))
+
+    def test_log_separa_pedido_aceito_de_mensagem_respondida(self):
+        gh = GitHubFalso(comentarios=[comentario(901)], issues=[{"number": 17}],
+                         estado={"ultimo_id": 900, "quando": _iso(AGORA)})
+        _, log = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
+        self.assertIn("PEDIDO ACEITO PELA API NÃO É MENSAGEM RESPONDIDA", log)
 
     def test_modulo_nao_tem_segredo_nem_url_de_terceiro(self):
         fonte = self._arquivo("avisar_novo.py")
