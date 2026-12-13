@@ -71,3 +71,53 @@ cuja Actions está bloqueada por cobrança, então o `issue_comment` do lado pri
 opções reais são: webhook externo, cron externo com o PAT, ou a máquina do dono rodando
 `avisar_chat.py --enviar`. **Nenhuma delas foi criada nesta rodada** — criar automação que dispara em
 mensagem real sem poder testá-la com mensagem real seria trocar um defeito por outro.
+
+---
+
+# 13/12/2026 — a ligação foi feita, e o que ela garante (e não garante)
+
+O que faltava ("quem chame o emissor") está ligado: `.github/workflows/aviso.yml` (workflow
+`451799886`) roda `avisar_novo.py`. Nada do `agente` foi religado.
+
+## Cadência — medida, não presumida
+
+| relógio | pedido | entregue de fato |
+|---|---|---|
+| `aviso.yml` | `*/5` | **zero** execuções agendadas entre `02:45Z` e `03:12Z` de 13/12 (27 min, arquivo em `main` e `active`) |
+| `chat.yml` | `*/10` | ~1 run/dia (medido 08/11–12/12: 96 `schedule` em 100 runs, concentrados) |
+| `sentinela`/`batente`/`checkup` | `*/10` | ~1 run/dia entre 29/11 e 12/12 |
+
+**Conclusão honesta:** o caminho existe e funciona quando acionado (runs `49058306035` e
+`49060080699`, ambos `success`, ambos sem nada a avisar), mas **o "na hora" não está comprovado**:
+o agendador do GitHub, nesta conta, não entrega nem `*/10`. Quem prometer resposta em minutos está
+prometendo o que não foi medido.
+
+## O que o desenho garante
+
+- **Sem perda por tempo:** a decisão é por `id > ultimo_id`. Mensagem de 30 h — ou de dias — continua
+  elegível; a janela de 24 h existe só no primeiro run (para não acordar o chat pelo acervo antigo).
+- **Sem perda na borda da leitura:** leitura com margem de 15 min no `since`, para a mensagem escrita
+  durante a verificação não ficar fora para sempre.
+- **Sem disparo duplo por concorrência:** reserva gravada com `PUT` condicional (`sha`) antes do
+  dispatch; a segunda verificação recebe 409 e não dispara.
+- **Sem disparo duplo por queda:** se o processo morrer entre o dispatch e a gravação da marca, o
+  tique seguinte **reconcilia** pelos runs `repository_dispatch` do chat e confirma em vez de repetir.
+- **Repetição não vira resposta dupla:** `varrer.pendentes()` só considera pendente a mensagem cuja
+  marca `<!--resp:...-->` ainda não foi publicada.
+- **404 ≠ sem acesso:** arquivo ausente é marca zero (primeiro run); 403/estado corrompido é "não sei"
+  e o script **não decide** — tratar falta de acesso como marca zero é o que repetiria avisos antigos.
+- **Escopo:** todas as conversas (169 abertas em 13/12), não só `#17` — as falas recentes estavam em
+  `#3`, `#17`, `#116`, `#265` e `#276`.
+
+## Limite conhecido
+
+Se o dispatch sair, o run do chat nascer e depois for **apagado**, a reconciliação não acha o run e o
+pedido se repete: um run a mais, nunca uma resposta dupla.
+
+## O que continua fora do alcance deste caminho
+
+- **Telegram** e **e-mail**: entram pelo próprio chat (`tools/telegram-chat.js`, `email-poll.js`), não
+  viram comentário no GitHub antes do run. Para acordar o motor por eles seria preciso o token do
+  Telegram num segundo repositório e um `getUpdates` que disputa com o do chat (409) — **não feito**.
+- **Latência garantida**: exigiria evento de verdade. Só existe em repositório com Actions ativa; o
+  `agente` está bloqueado por cobrança desde 31/10/2026.

@@ -17,6 +17,9 @@ name: aviso (mensagem nova → chat)
 #   4. O `schedule` do `chat.yml` e a cadeia `workflow_dispatch` de `varrer`/`sentinela` continuam
 #      valendo: isto é um caminho a mais, não substituto.
 #   5. Se o pedido falhar, o log diz o motivo e **não** afirma que o motor respondeu.
+#   6. CADÊNCIA NÃO GARANTIDA: medido em 13/12/2026, este repositório recebeu ZERO execuções
+#      agendadas nos primeiros 27 minutos com `*/5` (o `chat.yml`, com `*/10`, entrega ~1/dia).
+#      O caminho funciona quando acionado; "na hora" não está comprovado.
 on:
   schedule:
     - cron: '*/5 * * * *'
