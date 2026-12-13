@@ -113,7 +113,7 @@ class TransporteSimulado(unittest.TestCase):
         evento = {"action": "mensagem", "client_payload": dict(corpo["client_payload"])}
         self.assertEqual(evento["action"], corpo["event_type"])
         self.assertEqual(evento["client_payload"]["pedido"], "teste")
-        self.assertEqual(evento["client_payload"]["origem"], "avisar-chat")
+        self.assertEqual(evento["client_payload"]["origem"], "aviso-chat")
 
 
 class PrivacidadeDoPayload(unittest.TestCase):

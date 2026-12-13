@@ -6,24 +6,41 @@ ninguém o chamava quando chegava mensagem. O repositório privado não pode hos
 **lê a mensagem já registrada** no repositório das conversas e, se for do dono e nova, pede um run
 do `chat.yml`.
 
-Regras que o código e os testes cobram:
+DESENHO CONTRA PERDA E CONTRA REPETIÇÃO (13/12/2026)
+----------------------------------------------------
+Duas coisas podem dar errado quando se liga um aviso por fora do chat: a mensagem se perder em
+silêncio, ou o mesmo pedido sair duas vezes e o chat responder duas vezes. O desenho trata as duas:
 
-1. **Só depois de registrada.** O aviso nasce de um comentário que a API devolveu — nunca de texto
-   que passa por aqui antes de existir no repositório.
-2. **Sem conteúdo no evento.** O payload é só `{pedido: "mensagem", origem: "aviso-chat"}`. Nada de
-   texto, id de comentário, nome de conversa ou e-mail. Os logs contam, não transcrevem.
-3. **Sem duplicar e sem ciclo.** Marca d'água (`MEMORIA/aviso-chat.json`, último comentário já
-   avisado) + não avisar se já existe run do chat na fila. O aviso não se auto-aciona: quem ele
-   aciona é o `chat.yml`, que não chama este script.
-4. **Cron é alternativa, não substituto.** O `chat.yml` continua com o `schedule` e com a cadeia
-   `workflow_dispatch` de `varrer`/`sentinela`; este aviso é um caminho a mais.
-5. **Falha é estado, não resposta.** Se o dispatch falhar, a marca d'água **não** avança, o motivo
-   aparece no log e nada se afirma sobre o motor ter respondido.
+1. **Sem limite por tempo.** A regra é `id > ultimo_id`, não "mais recente que 24 h". Se o relógio
+   do GitHub ficar dias sem rodar, a mensagem continua elegível — nada é descartado porque
+   envelheceu. O teto de 24 h vale **só no primeiro run** (quando ainda não há marca d'água), para
+   não acordar o chat por causa do acervo antigo; o que ficar de fora é contado no log e continua
+   pendente para o cron do chat.
+2. **Reserva antes do disparo.** Antes de pedir o run, grava-se `pendente` no estado com escrita
+   condicional (sha). Só uma verificação vence; a outra vê `conflito` e não faz nada. É o que
+   impede duas verificações simultâneas de dispararem o mesmo pedido.
+3. **Reconciliação depois.** Se o processo morrer entre o dispatch aceito e a gravação final, o
+   estado fica com `pendente`. O tique seguinte **não dispara de novo**: pergunta à API se existe
+   run `repository_dispatch` do chat criado depois da reserva. Existe ⇒ confirma e fecha a marca;
+   não existe ⇒ o pedido não saiu, e aí sim dispara.
+4. **O receptor também é idempotente.** Mesmo que dois pedidos escapem, `varrer.pendentes()` só
+   considera pendente a mensagem do dono cuja marca (`<!--resp:c<id>-->`) ainda não aparece nas
+   respostas — o segundo run não responde duas vezes. Provado em `teste-aviso-de-mensagem.py`.
+5. **404 de arquivo ausente ≠ falta de acesso.** Arquivo de estado inexistente é marca zero
+   (legítimo, primeiro run). 403/401/5xx/estado corrompido é **não sei**: o script não decide, não
+   avisa e diz isso no log. Tratar falta de acesso como marca zero é justamente o que faria repetir
+   avisos antigos.
+
+O que **não** é garantido (limite conhecido): se o dispatch sair, o run do chat for criado e depois
+apagado, e a reconciliação não encontrar o run, o pedido será repetido — sem resposta dupla, por
+causa do item 4, mas com um run a mais. E a cadência do relógio do GitHub não é garantida: medido
+em 12–13/12/2026, `schedule` de 5 min pode simplesmente não acontecer por horas.
 
 Uso:
     python3 avisar_novo.py            # simula: diz o que faria, não envia
     python3 avisar_novo.py --enviar   # lê, decide e (se couber) dispara o repository_dispatch
 """
+import base64
 import datetime
 import json
 import os
@@ -33,8 +50,22 @@ import avisar_chat as A
 import comum as C
 
 ARQ_ESTADO = "MEMORIA/aviso-chat.json"
-JANELA_HORAS = float(os.environ.get("AVISO_JANELA_HORAS", "24"))
-MAX_LEITURA = 50
+# Teto de tempo só para o primeiro run (sem marca d'água). Depois disso a regra é por id.
+JANELA_INICIAL_HORAS = float(os.environ.get("AVISO_JANELA_HORAS", "24"))
+# Margem para trás no `since`: uma mensagem escrita entre a leitura e a gravação tem `created_at`
+# anterior a `quando` e id acima do alvo. Sem folga, ela nunca apareceria numa leitura futura —
+# perda silenciosa. A repetição é inofensiva: quem decide é `id > ultimo_id`.
+MARGEM_LEITURA_MINUTOS = float(os.environ.get("AVISO_MARGEM_MIN", "15"))
+# Lacuna a partir da qual o log avisa que o relógio ficou parado (não muda a decisão).
+LACUNA_ALERTA_HORAS = float(os.environ.get("AVISO_LACUNA_HORAS", "6"))
+MAX_LEITURA = 100
+MAX_PAGINAS = 3
+MAX_CONVERSAS = 3
+# Tempo mínimo entre a reserva e a pergunta "o run saiu?", para não decidir no calor do momento.
+GRACA_SEGUNDOS = float(os.environ.get("AVISO_GRACA_S", "120"))
+# Tolerância de relógio entre a reserva local e o `created_at` que a API devolve.
+FOLGA_SEGUNDOS = 60
+RUNS_POR_LEITURA = 20
 MARCA_CASA = ("<!--robo:", "<!--resp:")
 
 
@@ -44,6 +75,14 @@ def _agora():
 
 def _iso(momento):
     return momento.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _instante(texto):
+    """ISO da API → datetime UTC. Devolve None quando não dá para ler."""
+    try:
+        return datetime.datetime.fromisoformat(str(texto).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
 
 
 def da_casa(corpo):
@@ -58,75 +97,159 @@ def _do_dono(usuario):
     return usuario.get("login") == C.DONO_GITHUB and usuario.get("type") != "Bot"
 
 
-def elegivel(comentario, desde_id=0, agora=None, janela_horas=None):
-    """Mensagem que merece acordar o chat: do dono, não é fala da casa, é nova e é recente."""
-    agora = agora or _agora()
-    janela_horas = JANELA_HORAS if janela_horas is None else janela_horas
+def conversa_de(comentario):
+    """Número da conversa a que o comentário pertence (`.../issues/17` → 17)."""
+    texto = str((comentario or {}).get("issue_url") or "")
+    if "/pull/" in texto:
+        return None
     try:
-        ident = int(comentario.get("id") or 0)
+        return int(texto.rstrip("/").rsplit("/", 1)[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def elegivel(comentario, desde_id=0, agora=None, janela_horas=None, abertas=None):
+    """Mensagem que merece acordar o chat: do dono, não é fala da casa, é nova — e, se houver
+    `abertas`, pertence a uma conversa que o chat realmente varre (issue aberta)."""
+    agora = agora or _agora()
+    try:
+        ident = int((comentario or {}).get("id") or 0)
     except (TypeError, ValueError):
         return False
     if ident <= int(desde_id or 0):
         return False
-    if not _do_dono(comentario.get("user")):
+    if not _do_dono((comentario or {}).get("user")):
         return False
-    if not str(comentario.get("body") or "").strip():
-        return False          # abertura vazia não é pedido
-    if da_casa(comentario.get("body")):
+    if conversa_de(comentario) is None:
+        return False                       # comentário de pull request
+    if abertas is not None and conversa_de(comentario) not in abertas:
+        return False                       # conversa fechada: o chat não a varre
+    if not str((comentario or {}).get("body") or "").strip():
+        return False                       # abertura vazia não é pedido
+    if da_casa((comentario or {}).get("body")):
         return False
-    if "pull" in str(comentario.get("issue_url") or ""):
+    if not janela_horas:
+        return True
+    instante = _instante((comentario or {}).get("created_at"))
+    if instante is None:
         return False
-    quando = comentario.get("created_at") or ""
-    try:
-        instante = datetime.datetime.fromisoformat(quando.replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    if janela_horas and (agora - instante).total_seconds() > janela_horas * 3600:
-        return False
-    return True
+    return (agora - instante).total_seconds() <= janela_horas * 3600
 
 
-def decidir(comentarios, estado, chat_ocupado=False, agora=None, janela_horas=None):
+def decidir(comentarios, estado, chat_ocupado=False, agora=None, abertas=None,
+            janela_horas=None):
     """Devolve (acao, motivo, novos). `acao` é "avisar" ou "nada"."""
     if chat_ocupado:
         return "nada", "chat_ja_na_fila", []
     desde = int((estado or {}).get("ultimo_id") or 0)
-    novos = [c for c in (comentarios or []) if elegivel(c, desde, agora, janela_horas)]
+    novos = [c for c in (comentarios or [])
+             if elegivel(c, desde, agora, janela_horas, abertas)]
     if not novos:
         return "nada", "nenhuma_mensagem_nova", []
     novos.sort(key=lambda c: int(c.get("id") or 0))
     return "avisar", "mensagem_nova", novos
 
 
-def ler_estado():
-    """Marca d'água. Ausente ou ilegível = zero (a janela de tempo evita ressuscitar o acervo)."""
-    bruto = C.ler_remoto(ARQ_ESTADO, "")
-    if not bruto:
-        return {"ultimo_id": 0, "quando": ""}
+# ------------------------------------------------------------------ estado (marca d'água)
+
+def ler_estado(gh=None):
+    """Lê a marca d'água e diz o que aconteceu: ("ok" | "ausente" | "sem_acesso").
+
+    Distinguir 404 de falta de acesso é o ponto: 404 é primeiro run; 403/401/erro de rede é
+    "não sei" — e "não sei" nunca pode virar marca zero, senão avisos antigos se repetem.
+    """
+    gh = gh or C.gh
+    vazio = {"ultimo_id": 0, "quando": "", "pendente": None, "verificado": ""}
     try:
-        dados = json.loads(bruto)
-        return {"ultimo_id": int(dados.get("ultimo_id") or 0), "quando": str(dados.get("quando") or "")}
-    except (ValueError, TypeError):
-        return {"ultimo_id": 0, "quando": ""}
+        info = gh("GET", f"/repos/{C.REPO}/contents/{ARQ_ESTADO}")
+    except Exception as e:  # noqa: BLE001
+        texto = str(e)
+        if "404" in texto:
+            return dict(vazio), "ausente", None
+        return None, "sem_acesso:" + C.sem_segredo(texto, 80), None
+    if not isinstance(info, dict) or not info.get("content"):
+        return None, "sem_acesso:conteudo_ilegivel", (info or {}).get("sha")
+    try:
+        dados = json.loads(base64.b64decode(info["content"]).decode("utf-8"))
+    except (ValueError, TypeError, KeyError):
+        return None, "sem_acesso:estado_corrompido", info.get("sha")
+    if not isinstance(dados, dict):
+        return None, "sem_acesso:estado_corrompido", info.get("sha")
+    pendente = dados.get("pendente")
+    return ({"ultimo_id": int(dados.get("ultimo_id") or 0),
+             "quando": str(dados.get("quando") or ""),
+             "pendente": pendente if isinstance(pendente, dict) else None,
+             "verificado": str(dados.get("verificado") or "")}, "ok", info.get("sha"))
 
 
-def gravar_estado(estado):
-    """Grava a marca d'água. Só é chamada DEPOIS de o aviso sair."""
-    C.escrever_remoto(ARQ_ESTADO, json.dumps(estado, indent=1) + "\n",
-                      "aviso-chat: marca d'água do último comentário avisado")
+def gravar_cas(gh, estado, sha):
+    """Grava o estado SÓ se ninguém gravou no meio (sha condicional).
 
+    Sem repetição às cegas de propósito: aqui a escrita condicional é usada como trava, não como
+    retry. Devolve "gravado" | "conflito".
+    """
+    corpo = {"message": "aviso-chat: marca d'água do último comentário avisado",
+             "content": base64.b64encode(
+                 (json.dumps(estado, indent=1, sort_keys=True) + "\n").encode("utf-8")
+             ).decode("ascii")}
+    if sha:
+        corpo["sha"] = sha
+    try:
+        gh("PUT", f"/repos/{C.REPO}/contents/{ARQ_ESTADO}", corpo)
+        return "gravado"
+    except Exception as e:  # noqa: BLE001
+        texto = str(e)
+        if "409" in texto or "422" in texto:
+            return "conflito"
+        raise
+
+
+# ------------------------------------------------------------------ leituras
 
 def ler_comentarios(gh=None, desde=None):
-    """Comentários de conversa (não de PR), mais recentes, a partir de `desde` quando possível."""
+    """Comentários de TODAS as conversas (não só uma), mais recentes, a partir de `desde`.
+
+    Devolve (lista, truncado). `truncado` avisa que a leitura parou no teto de páginas — sem isso,
+    uma rajada de comentários poderia esconder uma mensagem do dono em silêncio.
+    """
     gh = gh or C.gh
-    caminho = (f"/repos/{C.REPO}/issues/comments?per_page={MAX_LEITURA}"
-               "&sort=created&direction=desc")
-    if desde:
-        caminho += f"&since={desde}"
-    dados = gh("GET", caminho)
-    if not isinstance(dados, list):
-        raise RuntimeError("lista_de_comentarios_invalida")
-    return [c for c in dados if isinstance(c, dict)]
+    juntos, truncado = [], False
+    for pagina in range(1, MAX_PAGINAS + 1):
+        caminho = (f"/repos/{C.REPO}/issues/comments?per_page={MAX_LEITURA}"
+                   f"&sort=created&direction=desc&page={pagina}")
+        if desde:
+            caminho += f"&since={desde}"
+        dados = gh("GET", caminho)
+        if not isinstance(dados, list):
+            raise RuntimeError("lista_de_comentarios_invalida")
+        juntos.extend(c for c in dados if isinstance(c, dict))
+        if len(dados) < MAX_LEITURA:
+            break
+        truncado = pagina == MAX_PAGINAS
+    return juntos, truncado
+
+
+def conversas_abertas(gh=None):
+    """Números das conversas abertas — o mesmo universo que `varrer.pendentes()` percorre.
+
+    Se a leitura falhar, devolve None: aí o filtro de conversa não é aplicado (avisar a mais é
+    mais seguro do que silenciar) e o log conta que o escopo não foi confirmado.
+    """
+    gh = gh or C.gh
+    numeros = set()
+    try:
+        for pagina in range(1, MAX_CONVERSAS + 1):
+            dados = gh("GET", f"/repos/{C.REPO}/issues?state=open&sort=updated&direction=desc"
+                              f"&per_page=100&page={pagina}")
+            if not isinstance(dados, list):
+                return None
+            numeros.update(int(i["number"]) for i in dados
+                           if isinstance(i, dict) and i.get("number") and not i.get("pull_request"))
+            if len(dados) < 100:
+                return numeros
+        return None   # lista truncada: escopo não confirmado (não filtrar por ela)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def chat_ocupado(gh=None):
@@ -140,50 +263,206 @@ def chat_ocupado(gh=None):
     return False
 
 
-def verificar(gh=None, seco=True, agora=None):
+def runs_avisados(gh=None):
+    """Runs do chat criados por `repository_dispatch` — a prova de que um aviso saiu."""
+    gh = gh or C.gh
+    dados = gh("GET", f"/repos/{C.REPO_ROBO}/actions/workflows/chat.yml/runs"
+                      f"?event=repository_dispatch&per_page={RUNS_POR_LEITURA}")
+    if not isinstance(dados, dict) or not isinstance(dados.get("workflow_runs"), list):
+        raise RuntimeError("runs_ilegiveis")
+    return dados["workflow_runs"]
+
+
+# ------------------------------------------------------------------ reconciliação
+
+def reconciliar(gh, estado, agora=None):
+    """Resolve uma reserva pendente: o pedido saiu ou não?
+
+    "confirmado" — existe run de dispatch criado depois da reserva: não dispara de novo.
+    "nao_saiu"  — não existe run: o pedido não saiu, pode disparar.
+    "aguardando" — reserva recente: não decide agora (o run pode ainda estar nascendo).
+    "nao_seu"   — não deu para ler os runs: não decide, não dispara.
+    """
+    agora = agora or _agora()
+    pendente = (estado or {}).get("pendente") or {}
+    desde = _instante(pendente.get("desde"))
+    if desde is None:
+        return "sem_pendencia"
+    idade = (agora - desde).total_seconds()
+    if idade < GRACA_SEGUNDOS:
+        return "aguardando"
+    try:
+        runs = runs_avisados(gh)
+    except Exception:  # noqa: BLE001
+        return "nao_seu"
+    limite = desde - datetime.timedelta(seconds=FOLGA_SEGUNDOS)
+    for run in runs:
+        if str(run.get("event") or "") != "repository_dispatch":
+            continue
+        criado = _instante(run.get("created_at"))
+        if criado is not None and criado >= limite:
+            return "confirmado"
+    return "nao_saiu"
+
+
+# ------------------------------------------------------------------ fluxo
+
+def verificar(gh=None, seco=True, agora=None, janela_inicial_horas=None):
     """Fluxo completo. Devolve dict com `estado` final e o que foi feito — nunca levanta."""
     gh = gh or C.gh
     agora = agora or _agora()
+    janela = JANELA_INICIAL_HORAS if janela_inicial_horas is None else janela_inicial_horas
     saida = {"seco": bool(seco), "estado": "sem_acao", "motivo": "", "avisados": 0,
-             "destino": A.destino()}
-    estado = ler_estado()
-    desde = estado.get("quando") or _iso(agora - datetime.timedelta(hours=JANELA_HORAS))
+             "destino": A.destino(), "truncado": False, "reconciliacao": "",
+             "escopo": "confirmado"}
+
+    estado, situacao, sha = ler_estado(gh)
+    if situacao.startswith("sem_acesso"):
+        # Não sei o que já foi avisado: avisar agora poderia repetir; calar não perde nada porque
+        # o cron do chat continua valendo. Fica registrado, não se decide.
+        saida.update(estado="sem_leitura_de_estado", motivo=situacao)
+        relatar(saida)
+        return saida
+
+    # 1) Reserva anterior: antes de qualquer decisão, saber se aquele pedido saiu.
+    if estado.get("pendente"):
+        veredito = reconciliar(gh, estado, agora)
+        saida["reconciliacao"] = veredito
+        if veredito == "confirmado":
+            # A reserva NÃO avança `ultimo_id` (ver comentário em `reserva`): quem avança é este
+            # fechamento, com o alvo que estava reservado.
+            novo = {"ultimo_id": int((estado["pendente"] or {}).get("alvo")
+                                     or estado.get("ultimo_id") or 0),
+                    "quando": str((estado["pendente"] or {}).get("desde")
+                                  or estado.get("quando")),
+                    "pendente": None, "verificado": _iso(agora)}
+            if seco:
+                saida.update(estado="confirmaria", motivo="reserva_confirmada")
+                relatar(saida)
+                return saida
+            try:
+                gravar_cas(gh, novo, sha)
+            except Exception as e:  # noqa: BLE001
+                saida.update(estado="aviso_confirmado", motivo="estado_" + type(e).__name__)
+                relatar(saida)
+                return saida
+            saida.update(estado="aviso_confirmado", avisados=0)
+            relatar(saida)
+            return saida
+        if veredito == "aguardando":
+            saida.update(estado="aguardando_confirmacao", motivo="reserva_recente")
+            relatar(saida)
+            return saida
+        if veredito == "nao_seu":
+            saida.update(estado="sem_confirmacao", motivo="runs_ilegiveis")
+            relatar(saida)
+            return saida
+        # "nao_saiu": segue o fluxo e tenta de novo com o mesmo alvo (nada foi perdido).
+
+    primeira_vez = situacao == "ausente"
+    base = _instante(estado.get("quando")) if estado.get("quando") else None
+    desde = _iso(base - datetime.timedelta(minutes=MARGEM_LEITURA_MINUTOS)) if base else None
     try:
-        comentarios = ler_comentarios(gh, desde)
+        # Primeiro run lê sem `since`: é a única forma de fixar o ponto de partida no teto já
+        # existente (e de contar direito o que ficou de fora da janela inicial).
+        comentarios, truncado = ler_comentarios(gh, desde)
     except Exception as e:  # noqa: BLE001
         saida.update(estado="sem_leitura", motivo=type(e).__name__)
         relatar(saida)
         return saida
+    saida["truncado"] = truncado
+
+    abertas = conversas_abertas(gh)
+    saida["escopo"] = "confirmado" if abertas is not None else "nao_confirmado"
+
     try:
         ocupado = chat_ocupado(gh)
     except Exception as e:  # noqa: BLE001 — na dúvida, NÃO empilha
         saida.update(estado="sem_acao", motivo="nao_sei_se_ocupado:" + type(e).__name__)
         relatar(saida)
         return saida
-    acao, motivo, novos = decidir(comentarios, estado, ocupado, agora)
+
+    acao, motivo, novos = decidir(comentarios, estado, ocupado, agora, abertas,
+                                  janela if primeira_vez else None)
     saida["motivo"] = motivo
+
     if acao != "avisar":
+        # Primeiro run sem nada recente: semeia a marca com o teto já lido, para não acordar o
+        # chat pelo acervo antigo depois. Não avisa ninguém; só fixa o ponto de partida.
+        if primeira_vez and motivo == "nenhuma_mensagem_nova" and comentarios:
+            if seco:
+                saida.update(estado="semearia", motivo="ponto_de_partida_seria_fixado")
+                relatar(saida)
+                return saida
+            teto = max(int(c.get("id") or 0) for c in comentarios)
+            semente = {"ultimo_id": teto, "quando": _iso(agora), "pendente": None,
+                       "verificado": _iso(agora)}
+            try:
+                if gravar_cas(gh, semente, sha) == "gravado":
+                    saida.update(estado="semente", motivo="ponto_de_partida_fixado")
+                    relatar(saida)
+                    return saida
+            except Exception:  # noqa: BLE001 — sem semente o próximo run decide pela janela
+                pass
         relatar(saida)
         return saida
+
     if seco:
         saida.update(estado="avisaria", avisados=len(novos))
         relatar(saida)
         return saida
+
+    alvo = max(int(c.get("id") or 0) for c in novos)
+    if truncado:
+        # A leitura parou no teto: pode haver mensagem entre `estado.ultimo_id` e `alvo` que não
+        # foi vista. Não se perde (o chat continua com a fila dele), mas fica escrito.
+        saida["motivo"] = "mensagem_nova_leitura_truncada"
+
+    # A reserva marca `pendente` mas NÃO move a marca d'água: se o processo morrer entre o
+    # dispatch e a gravação final, a mensagem continua elegível — e só a reconciliação decide se
+    # ela já foi avisada. Avançar a marca aqui é o que produziria perda em silêncio.
+    reserva = {"ultimo_id": int(estado.get("ultimo_id") or 0),
+               "quando": str(estado.get("quando") or ""),
+               "pendente": {"desde": _iso(agora), "alvo": alvo},
+               "verificado": estado.get("verificado") or ""}
+    try:
+        if gravar_cas(gh, reserva, sha) == "conflito":
+            saida.update(estado="reserva_perdida", motivo="outra_verificacao_ganhou")
+            relatar(saida)
+            return saida
+    except Exception as e:  # noqa: BLE001 — sem reserva não se dispara: seria disparo sem trava
+        saida.update(estado="sem_reserva", motivo=type(e).__name__)
+        relatar(saida)
+        return saida
+
     r = A.avisar("mensagem", gh=gh, seco=False)
     if not r.get("enviado"):
-        # marca d'água NÃO avança: o próximo tique tenta de novo; nada se afirma sobre resposta
+        # Marca d'água NÃO pode ficar avançada: volta o estado anterior. Nada se afirma sobre
+        # resposta, e o próximo tique tenta de novo.
+        anterior = {"ultimo_id": int(estado.get("ultimo_id") or 0),
+                    "quando": str(estado.get("quando") or ""), "pendente": None,
+                    "verificado": estado.get("verificado") or ""}
+        # a reserva não moveu a marca, então "desfazer" é só limpar o `pendente`
+        volta = "nao_voltou"
+        try:
+            volta = gravar_cas(gh, anterior, _sha_atual(gh))
+        except Exception:  # noqa: BLE001
+            pass
         detalhe = str(r.get("detalhe") or "")
         saida.update(estado="nao_enviado",
                      motivo="dispatch_" + str(r.get("erro") or "falhou")
-                            + ((": " + detalhe) if detalhe else ""))
+                            + ((": " + detalhe) if detalhe else ""),
+                     desfeito=(volta == "gravado"))
         relatar(saida)
         return saida
-    novo_estado = {"ultimo_id": max(int(c.get("id") or 0) for c in novos),
-                   "quando": _iso(agora)}
+
+    final = {"ultimo_id": alvo, "quando": _iso(agora), "pendente": None,
+             "verificado": _iso(agora)}
     try:
-        gravar_estado(novo_estado)
-    except Exception as e:  # noqa: BLE001 — aviso saiu; só o registro falhou
-        saida.update(estado="aviso_enviado_estado_nao_gravado", motivo=type(e).__name__,
+        if gravar_cas(gh, final, _sha_atual(gh)) == "conflito":
+            raise RuntimeError("conflito_na_gravacao_final")
+    except Exception as e:  # noqa: BLE001 — aviso saiu; só o registro não fechou
+        saida.update(estado="aviso_enviado_estado_pendente", motivo=type(e).__name__,
                      avisados=len(novos))
         relatar(saida)
         return saida
@@ -192,22 +471,59 @@ def verificar(gh=None, seco=True, agora=None):
     return saida
 
 
+def _sha_atual(gh):
+    """sha do arquivo de estado agora (a reserva acabou de ser gravada)."""
+    try:
+        info = gh("GET", f"/repos/{C.REPO}/contents/{ARQ_ESTADO}")
+        return info.get("sha") if isinstance(info, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def relatar(r):
     """Conta o que aconteceu. Conta — não transcreve mensagem, não afirma resposta."""
     estado = r.get("estado")
+    extra = " · leitura truncada (mensagem entre a marca e o alvo pode ter escapado)" \
+        if r.get("truncado") else ""
+    if r.get("escopo") == "nao_confirmado":
+        extra += " · escopo de conversas abertas não confirmado (avisei por comentário)"
     if estado == "aviso_enviado":
         C.log(f"aviso pedido: {r['avisados']} mensagem(ns) nova(s) → run do chat solicitado "
-              f"(evento mensagem, destino {r['destino']}). Nada se afirma sobre resposta.")
-    elif estado == "aviso_enviado_estado_nao_gravado":
-        C.log(f"aviso pedido ({r['avisados']} mensagem(ns)), mas a marca d'água não foi gravada "
-              f"({r['motivo']}) — o próximo tique pode repetir o pedido; o chat ignora repetição.")
+              f"(evento mensagem, destino {r['destino']}). Nada se afirma sobre resposta.{extra}")
+    elif estado == "aviso_confirmado":
+        C.log("reserva anterior confirmada: o run do chat já tinha sido pedido — nada foi "
+              "disparado de novo (marca d'água fechada).")
+    elif estado == "aguardando_confirmacao":
+        C.log("reserva recente: esperando o run aparecer para confirmar — nada foi disparado.")
+    elif estado == "sem_confirmacao":
+        C.log("não deu para ler os runs do chat: reserva mantida, nada foi disparado.")
+    elif estado == "aviso_enviado_estado_pendente":
+        C.log(f"aviso pedido ({r['avisados']} mensagem(ns)), mas a gravação final falhou "
+              f"({r['motivo']}) — o estado ficou com reserva pendente; o próximo tique confirma "
+              f"sem disparar de novo.")
     elif estado == "nao_enviado":
-        C.log(f"aviso NÃO enviado ({r['motivo']}) — o cron do chat continua valendo; "
+        desfeito = "marca d'água restaurada" if r.get("desfeito") else \
+            "marca d'água NÃO restaurada — a reserva fica pendente e o próximo tique confirma"
+        C.log(f"aviso NÃO enviado ({r['motivo']}) — {desfeito}; o cron do chat continua valendo e "
               f"nenhuma resposta foi produzida.")
+    elif estado == "reserva_perdida":
+        C.log("outra verificação gravou o estado antes: esta não dispara nada.")
+    elif estado == "sem_reserva":
+        C.log(f"não gravei a reserva ({r['motivo']}): não disparei, para não disparar sem trava.")
     elif estado == "avisaria":
-        C.log(f"simulação: {r['avisados']} mensagem(ns) nova(s) — usaria --enviar para pedir o run")
+        C.log(f"simulação: {r['avisados']} mensagem(ns) nova(s) — usaria --enviar para pedir o run{extra}")
+    elif estado == "semearia":
+        C.log("simulação: fixaria o ponto de partida na marca d'água — nada foi gravado.")
+    elif estado == "confirmaria":
+        C.log("simulação: a reserva pendente seria confirmada — nada foi gravado.")
+    elif estado == "semente":
+        C.log("primeiro run sem mensagem recente: ponto de partida fixado na marca d'água "
+              "(acervo antigo não acorda o chat).")
     elif estado == "sem_leitura":
         C.log(f"sem aviso (sem_leitura: {r['motivo']}) — o cron do chat continua valendo")
+    elif estado == "sem_leitura_de_estado":
+        C.log(f"sem aviso (estado ilegível: {r['motivo']}) — não decidi nada: tratar isso como "
+              f"marca zero repetiria avisos antigos. O cron do chat continua valendo.")
     else:
         C.log(f"sem aviso ({estado}: {r.get('motivo')})")
 

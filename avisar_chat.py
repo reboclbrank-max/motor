@@ -43,7 +43,7 @@ import sys
 import comum as C
 
 EVENTO = "mensagem"
-ORIGEM = "avisar-chat"
+ORIGEM = "aviso-chat"
 PEDIDO_PADRAO = "mensagem"
 RE_PEDIDO = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 
