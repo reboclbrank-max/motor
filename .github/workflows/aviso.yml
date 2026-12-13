@@ -46,6 +46,14 @@ on:
       - 'motor local (sem cota)'
       - 'checkup (saúde dos motores)'
       - 'batente (coração dos motores)'
+      # acrescentados em 13/12 depois de observar `rotina` rodando por schedule às 03:49Z sem
+      # ninguém para pegar carona: todos os relógios da casa contam.
+      - 'rotina (a casa te procura)'
+      - 'auditoria-uso (o que está parado)'
+      - 'melhoria-continua (autocrítica + digestão + oficina)'
+      - 'exatidão (qual motor acerta o que tem resposta conferível)'
+      - 'prova-de-fogo (cada chave responde de verdade)'
+      - 'relatorio-semanal'
     types: [completed]
     # SÓ o que rodou na branch padrão. `branches` do workflow_run filtra pela branch da execução
     # que disparou: branch de pull request fica de fora por construção.

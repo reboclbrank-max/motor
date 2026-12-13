@@ -876,6 +876,7 @@ class AlternativaEPreservacao(unittest.TestCase):
         self.assertIn("workflow_run:", wf)
         self.assertIn("types: [completed]", wf)
         self.assertIn("'sentinela (vigia e auto-cura)'", wf)
+        self.assertIn("'rotina (a casa te procura)'", wf)
 
     def test_gatilho_workflow_run_nao_roda_codigo_de_pr(self):
         """`workflow_run` roda o workflow da branch PADRÃO; a trava é o filtro + o `if` do job."""
