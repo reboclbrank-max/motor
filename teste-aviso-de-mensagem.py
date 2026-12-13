@@ -690,6 +690,118 @@ class AusenteVersusSemAcesso(unittest.TestCase):
         self.assertEqual(r["escopo"], "nao_confirmado")
 
 
+
+# ==================================================================== H. duplicação do consumidor
+class DuplicacaoDoConsumidor(unittest.TestCase):
+    """Cenário pedido: o servidor ACEITA o comentário e a resposta se perde no caminho.
+
+    Duas perguntas diferentes, e a resposta não é a mesma:
+      (a) o comentário aceito aparece na leitura seguinte? então a segunda execução vê a marca e
+          não duplica;
+      (b) ele não aparece (leitura atrasada/consistência)? então a segunda execução duplica — e
+          isso é um limite real, não um detalhe.
+    """
+
+    def _servidor(self, comentarios, aceita_mas_perde=False, esconde_escrita=False):
+        estado = {"comentarios": [dict(c) for c in comentarios], "publicados": [],
+                  "esconde": esconde_escrita}
+
+        def publicar(numero, corpo):
+            novo = {"id": 900 + len(estado["publicados"]),
+                    "body": corpo, "created_at": _iso(AGORA),
+                    "user": {"login": DONO, "type": "User"}}
+            estado["comentarios"].append(novo)
+            estado["publicados"].append(novo)
+            if aceita_mas_perde:
+                raise RuntimeError("conexão caiu depois de o servidor aceitar")
+            return novo
+
+        def ler(numero):
+            itens = [dict(c) for c in estado["comentarios"]]
+            if estado["esconde"]:
+                itens = [c for c in itens if c["id"] < 900]   # o aceito ainda não aparece
+            return itens
+
+        return estado, publicar, ler
+
+    def test_aceito_e_resposta_perdida_nao_duplica_na_proxima_execucao(self):
+        import responder as R
+        estado, publicar, ler = self._servidor([], aceita_mas_perde=True)
+        corpo = f"{C.ASSINATURA} resposta\n\n<!--resp:c901-->"
+        with self.assertRaises(RuntimeError):
+            publicar(17, corpo)                    # aceito no servidor, resposta perdida
+        self.assertEqual(len(estado["comentarios"]), 1)
+        original = C.comentarios_da_conversa_verificados
+        C.comentarios_da_conversa_verificados = ler
+        try:
+            ja = R.ja_respondida(17, "c901")
+        finally:
+            C.comentarios_da_conversa_verificados = original
+        self.assertTrue(ja, "a leitura seguinte tem de enxergar o comentário aceito")
+
+    def test_aceito_mas_invisivel_na_leitura_seguinte_duplica_e_isso_esta_documentado(self):
+        import responder as R
+        estado, publicar, ler = self._servidor([], esconde_escrita=True)
+        corpo = f"{C.ASSINATURA} resposta\n\n<!--resp:c901-->"
+        publicar(17, corpo)
+        original = C.comentarios_da_conversa_verificados
+        C.comentarios_da_conversa_verificados = ler
+        try:
+            ja = R.ja_respondida(17, "c901")
+        finally:
+            C.comentarios_da_conversa_verificados = original
+        self.assertFalse(ja)
+        publicar(17, corpo)                        # segunda execução responderia de novo
+        self.assertEqual(len(estado["publicados"]), 2,
+                         "sem ver a escrita anterior, a trava de leitura não protege")
+
+    def test_resposta_sem_marca_nao_protege(self):
+        """Resposta publicada por caminho antigo, sem `<!--resp:...-->`, não conta como respondida."""
+        import responder as R
+        antiga = {"id": 901, "body": "resposta antiga sem marca", "created_at": _iso(AGORA),
+                  "user": {"login": DONO, "type": "User"}}
+        original = C.comentarios_da_conversa_verificados
+        C.comentarios_da_conversa_verificados = lambda n: [dict(antiga)]
+        try:
+            self.assertFalse(R.ja_respondida(17, "c901"))
+        finally:
+            C.comentarios_da_conversa_verificados = original
+
+    def test_caminho_de_reprocessamento_ignora_a_trava_e_nao_esta_ligado(self):
+        """`responder` pula a trava quando a origem é reprocessamento — mas nenhum workflow liga isso."""
+        fonte = open(os.path.join(AQUI, "responder.py"), encoding="utf-8").read()
+        self.assertIn('origem == "reprocessamento"', fonte)
+        self.assertIn("ignoro a trava anti-duplicado", fonte)
+        pasta = os.path.join(AQUI, ".github", "workflows")
+        ligados = []
+        for nome in sorted(os.listdir(pasta)):
+            if not nome.endswith(".yml"):
+                continue
+            with open(os.path.join(pasta, nome), encoding="utf-8") as f:
+                if "REPROCESSAR_ISSUE" in f.read():
+                    ligados.append(nome)
+        self.assertEqual(ligados, [], "algum workflow passou a ligar o caminho que ignora a trava")
+
+    def test_grupo_de_concorrencia_so_cobre_este_repositorio(self):
+        """`concurrency` do GitHub vale por repositório: outra cópia do chat.yml não é serializada."""
+        import re
+        chat = open(os.path.join(AQUI, ".github", "workflows", "chat.yml"), encoding="utf-8").read()
+        grupo = re.search(r"group:\s*(\S+)", chat)
+        self.assertIsNotNone(grupo)
+        aviso = open(os.path.join(AQUI, "avisar_novo.py"), encoding="utf-8").read()
+        self.assertIn("C.REPO_ROBO", aviso)          # o aviso só aponta para o repositório do código
+        self.assertNotIn("REPO_CONVERSAS}/actions", aviso)
+
+    def test_pedido_aceito_nao_e_resposta_publicada(self):
+        """O aviso não lê o resultado do run: aceito ≠ executado ≠ respondido."""
+        fonte = open(os.path.join(AQUI, "avisar_novo.py"), encoding="utf-8").read()
+        self.assertIn("PEDIDO ACEITO PELA API", fonte)
+        self.assertIn("RESPONDIDA", fonte)
+        # nada no aviso publica comentário: o único POST dele é o dispatch
+        self.assertEqual(fonte.count('"POST"'), 0, "o aviso passou a fazer POST próprio")
+        self.assertIn('A.avisar("mensagem"', fonte)
+
+
 # ==================================================================== G. preservação
 class AlternativaEPreservacao(unittest.TestCase):
     def _arquivo(self, *partes):
@@ -764,6 +876,42 @@ class AlternativaEPreservacao(unittest.TestCase):
         self.assertIn("workflow_run:", wf)
         self.assertIn("types: [completed]", wf)
         self.assertIn("'sentinela (vigia e auto-cura)'", wf)
+
+    def test_gatilho_workflow_run_nao_roda_codigo_de_pr(self):
+        """`workflow_run` roda o workflow da branch PADRÃO; a trava é o filtro + o `if` do job."""
+        wf = self._arquivo(".github", "workflows", "aviso.yml")
+        bloco = wf.split("workflow_run:", 1)[1].split("workflow_dispatch:", 1)[0]
+        self.assertIn("branches: [main]", bloco)
+        self.assertIn("github.event.workflow_run.event != 'pull_request'", wf)
+        self.assertIn("github.event.workflow_run.head_branch == 'main'", wf)
+        # nada de artefato da execução que disparou
+        for proibido in ("download-artifact", "gh run download", "workflow_run.id",
+                         "workflow_run.head_sha"):
+            self.assertNotIn(proibido, wf, proibido)
+        # o código roda a partir da branch padrão, com o PAT fora do .git
+        self.assertIn("persist-credentials: false", wf)
+        self.assertIn("github.event.repository.default_branch", wf)
+        self.assertIn("actions/checkout@" + "11d5960a326750d5838078e36cf38b85af677262", wf)
+
+    def test_nenhum_workflow_da_carona_e_disparado_por_pull_request(self):
+        """Se algum dos 14 ganhar `pull_request`, a carona passa a reagir a código de PR."""
+        import glob
+
+        texto = self._arquivo(".github", "workflows", "aviso.yml")
+        bloco = texto.split("workflow_run:", 1)[1].split("workflow_dispatch:", 1)[0]
+        nomes = re.findall(r"^\s+- '([^']+)'", bloco, re.M)
+        self.assertTrue(nomes)
+        for nome in nomes:
+            arquivo = None
+            for caminho in glob.glob(os.path.join(AQUI, ".github", "workflows", "*.yml")):
+                if f"name: {nome}" in open(caminho, encoding="utf-8").read():
+                    arquivo = caminho
+                    break
+            self.assertIsNotNone(arquivo, f"workflow listado não existe: {nome}")
+            corpo = open(arquivo, encoding="utf-8").read()
+            trecho = corpo.split("\non:", 1)[-1]
+            gatilhos = trecho.split("\njobs:", 1)[0]
+            self.assertNotIn("pull_request", gatilhos, nome)
 
     def test_pega_carona_nao_cria_ciclo(self):
         """Se o aviso escutasse o chat, seria ciclo: chat → aviso → chat.

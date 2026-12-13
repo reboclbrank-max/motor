@@ -23,9 +23,11 @@ silêncio, ou o mesmo pedido sair duas vezes e o chat responder duas vezes. O de
    estado fica com `pendente`. O tique seguinte **não dispara de novo**: pergunta à API se existe
    run `repository_dispatch` do chat criado depois da reserva. Existe ⇒ confirma e fecha a marca;
    não existe ⇒ o pedido não saiu, e aí sim dispara.
-4. **O receptor também é idempotente.** Mesmo que dois pedidos escapem, `varrer.pendentes()` só
-   considera pendente a mensagem do dono cuja marca (`<!--resp:c<id>-->`) ainda não aparece nas
-   respostas — o segundo run não responde duas vezes. Provado em `teste-aviso-de-mensagem.py`.
+4. **O receptor deduplica por marca, mas não "nunca duplica".** `varrer.pendentes()` só considera
+   pendente a mensagem cuja marca (`<!--resp:c<id>-->`) ainda não aparece nas respostas. Isso protege
+   repetição **sequencial**; não protege duas execuções simultâneas (a trava aí é o
+   `concurrency` do workflow) nem o caso de a escrita aceita não aparecer na leitura seguinte, nem
+   resposta publicada sem marca. Os três limites estão testados em `teste-aviso-de-mensagem.py`.
 5. **404 de arquivo ausente ≠ falta de acesso.** Arquivo de estado inexistente é marca zero
    (legítimo, primeiro run). 403/401/5xx/estado corrompido é **não sei**: o script não decide, não
    avisa e diz isso no log. Tratar falta de acesso como marca zero é justamente o que faria repetir

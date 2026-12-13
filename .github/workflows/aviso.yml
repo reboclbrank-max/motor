@@ -47,6 +47,9 @@ on:
       - 'checkup (saúde dos motores)'
       - 'batente (coração dos motores)'
     types: [completed]
+    # SÓ o que rodou na branch padrão. `branches` do workflow_run filtra pela branch da execução
+    # que disparou: branch de pull request fica de fora por construção.
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -59,10 +62,22 @@ concurrency:
 
 jobs:
   avisar:
+    # Duas travas além do `branches`: (1) o evento que disparou não pode ser de pull request;
+    # (2) o código executado é o da branch padrão — este job nunca roda código nem baixa artefato
+    # da execução que o acionou.
+    if: >-
+      github.event_name != 'workflow_run'
+      || (github.event.workflow_run.head_branch == 'main'
+          && github.event.workflow_run.event != 'pull_request')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Explícito: no evento `workflow_run` o que roda é o código da branch padrão, nunca o da
+          # execução que disparou. E o PAT não fica guardado no .git do runner.
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
