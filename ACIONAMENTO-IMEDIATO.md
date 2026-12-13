@@ -121,3 +121,56 @@ pedido se repete: um run a mais, nunca uma resposta dupla.
   Telegram num segundo repositório e um `getUpdates` que disputa com o do chat (409) — **não feito**.
 - **Latência garantida**: exigiria evento de verdade. Só existe em repositório com Actions ativa; o
   `agente` está bloqueado por cobrança desde 31/10/2026.
+
+---
+
+# 13/12/2026 (2ª rodada) — 404, concorrência do consumidor e gatilhos a mais
+
+## Cadência: o problema é o `*/5`, não o repositório
+
+Até `03:36Z`, `aviso.yml` com `*/5`: **zero** execuções agendadas em ~50 min. No mesmo período, os
+relógios diários da casa **rodaram normalmente** — `bom-dia` 02:30, `boletim` 01:49, `oficina`
+01:37, `inspire` 01:23, `banco` 01:19, `caca-motores` 00:14, `vitrine` 00:00, `estudo` 22:48,
+`sentinela` 22:01. O agendador do GitHub está vivo; ele é que não entrega `*/5` nesta conta.
+
+**Consequência adotada:** `aviso.yml` também acorda por `workflow_run` quando um desses 14
+workflows da casa termina (~10-20 oportunidades/dia, custo zero, sem agendamento nem credencial
+nova). `chat.yml` **não** está na lista — chat → aviso → chat seria ciclo.
+
+Ainda assim: **não é "na hora"**. É mais chance de ser cedo.
+
+## 404 só é ausência com acesso provado
+
+`GET` de conteúdo devolve 404 tanto para "arquivo não existe" quanto para "este token não vê o
+repositório". Antes de aceitar ausência, `avisar_novo.py` prova: (1) `/repos/<conversas>` responde
+com o `full_name` esperado; (2) a listagem de `MEMORIA` abre com o mesmo token e `?ref=<branch
+padrão>`; (3) o arquivo **não** está nessa listagem. Se a listagem traz o arquivo e o `GET` falha,
+é leitura quebrada. Qualquer "não sei" ⇒ **para sem reiniciar a marca**.
+
+## Duplicação: onde está a trava (e onde não está)
+
+- **Não está no código do chat.** `responder.ja_respondida()` é ler-e-depois-agir: duas execuções
+  que leiam antes de qualquer marca publicada respondem as duas. Teste incluído para não deixar
+  dúvida.
+- **Está no workflow:** `concurrency: group: motor-chat` com `cancel-in-progress: false` — o GitHub
+  serializa; a segunda espera e, quando roda, a marca já existe.
+- **Poderia estar na outbox** (`identidade(tipo, destino, origem)` + escrita condicional), mas ela é
+  opt-in (`REBOCL_OUTBOX_COMENTARIOS=1`) e **nenhum workflow liga**.
+- **No aviso**, a trava é a reserva com `sha` antes do dispatch + reconciliação pelos runs.
+
+## "Pedido aceito" ≠ "mensagem respondida"
+
+O log do aviso diz, com essas palavras: **PEDIDO ACEITO PELA API NÃO É MENSAGEM RESPONDIDA**. E a
+confirmação da reserva diz que run existente não prova resposta. Nada neste repositório observa o
+que o run do chat fez.
+
+## A janela inicial de 24 h continua podendo deixar mensagem de fora
+
+Só no **primeiro** run (sem marca d'água) e só para não acordar o chat pelo acervo antigo. O log da
+semente passa a **contar** quantas mensagens do dono ficaram de fora; elas continuam pendentes para
+o cron do chat, que não tem janela (`JANELA_HORAS=0`).
+
+Conferência feita em 13/12, por leitura (sem transcrever texto): **17** mensagens do dono sem
+resposta em conversa aberta — **16** na fila de revisão histórica (o chat não as executa de
+propósito) e **1** fala da casa num formato antigo (`🌅 **Turno autônomo …`, login do dono, sem
+marca invisível). Nenhuma mensagem real ficou escondida pela marca d'água.
