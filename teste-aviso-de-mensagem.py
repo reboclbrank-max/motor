@@ -759,6 +759,23 @@ class AlternativaEPreservacao(unittest.TestCase):
         _, log = capturar(N.verificar, gh=gh, seco=False, agora=AGORA)
         self.assertIn("PEDIDO ACEITO PELA API NÃO É MENSAGEM RESPONDIDA", log)
 
+    def test_aviso_pega_caronas_nos_relogios_que_o_github_entrega(self):
+        wf = self._arquivo(".github", "workflows", "aviso.yml")
+        self.assertIn("workflow_run:", wf)
+        self.assertIn("types: [completed]", wf)
+        self.assertIn("'sentinela (vigia e auto-cura)'", wf)
+
+    def test_pega_carona_nao_cria_ciclo(self):
+        """Se o aviso escutasse o chat, seria ciclo: chat → aviso → chat."""
+        import yaml
+        wf = yaml.safe_load(self._arquivo(".github", "workflows", "aviso.yml"))
+        gatilhos = wf.get(True) or wf.get("on")
+        nomes = (gatilhos.get("workflow_run") or {}).get("workflows") or []
+        self.assertNotIn("chat (motor público)", nomes)
+        self.assertNotIn("aviso (mensagem nova → chat)", nomes)
+        for nome in nomes:
+            self.assertNotIn("testes", nome)     # nada de caminho vindo de pull_request
+
     def test_modulo_nao_tem_segredo_nem_url_de_terceiro(self):
         fonte = self._arquivo("avisar_novo.py")
         for proibido in ("ghp_", "github_pat_", "sk-", "api.telegram.org", "https://api."):

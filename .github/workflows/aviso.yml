@@ -23,6 +23,30 @@ name: aviso (mensagem nova → chat)
 on:
   schedule:
     - cron: '*/5 * * * *'
+  # PEGA-CARONA NOS RELÓGIOS QUE O GITHUB ENTREGA (13/12/2026).
+  # Medido: este workflow com `*/5` não recebeu NENHUMA execução agendada em ~45 min, enquanto os
+  # relógios diários da casa (sentinela, banco, inspire, bom-dia...) rodaram normalmente. Então o
+  # aviso também acorda quando um desses termina: são ~10-20 oportunidades por dia a custo zero
+  # (o job dura segundos), sem criar agendamento novo nem credencial nova.
+  # NUNCA listar "chat (motor público)" aqui: chat → aviso → chat seria um ciclo. E nada de
+  # workflow disparado por pull_request: código de PR não entra neste caminho.
+  workflow_run:
+    workflows:
+      - 'sentinela (vigia e auto-cura)'
+      - 'banco (fatos da casa)'
+      - 'inspire (turno autônomo)'
+      - 'bom-dia'
+      - 'boletim (Telegram diário)'
+      - 'oficina (propõe ferramenta nova)'
+      - 'vitrine (canais parados trabalhando, sem publicar)'
+      - 'caca-motores (universo sem chave)'
+      - 'estudo (autodidata)'
+      - 'varredura-motores'
+      - 'motores (teste de verdade)'
+      - 'motor local (sem cota)'
+      - 'checkup (saúde dos motores)'
+      - 'batente (coração dos motores)'
+    types: [completed]
   workflow_dispatch:
 
 permissions:
