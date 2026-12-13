@@ -48,7 +48,9 @@ concurrency:
 jobs:
   responder:
     # O dono disparando, ou o próprio relógio. Estranho não aciona o cérebro.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.actor == 'reboclbrank-max'
+    # `origem == 'aviso-chat'` é a marca do aviso interno (avisar_novo.py): só ele e o dono
+    # acordam o cérebro. Estranho que mande `repository_dispatch` sem essa marca continua barrado.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.actor == 'reboclbrank-max' || (github.event_name == 'repository_dispatch' && github.event.client_payload.origem == 'aviso-chat')
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:

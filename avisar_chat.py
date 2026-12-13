@@ -91,6 +91,10 @@ def avisar(pedido=None, gh=None, seco=True):
         saida["enviado"] = True
     except Exception as e:  # noqa: BLE001 — falha de transporte nunca derruba quem chamou
         saida["erro"] = type(e).__name__
+        # motivo curto e saneado (sem token/URL de serviço): o estado precisa ser informável
+        saneador = getattr(C, "sem_segredo", None)
+        texto = saneador(str(e), 120) if callable(saneador) else str(e)[:120]
+        saida["detalhe"] = texto
     return saida
 
 

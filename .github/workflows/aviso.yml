@@ -1,0 +1,50 @@
+name: aviso (mensagem nova → chat)
+
+# ACIONAMENTO IMEDIATO — a ligação que faltava (12/12/2026).
+#
+# O `chat.yml` declara `repository_dispatch: types: [mensagem]`, mas nada emitia o evento quando
+# chegava mensagem: o repositório privado não pode hospedar esse chamador (agendamentos desligados
+# por cobrança desde 31/10/2026). Aqui, no repositório do código — onde Actions é ilimitado — o
+# `avisar_novo.py` LÊ a mensagem que já está registrada no repositório das conversas e, se for do
+# dono e nova, pede um run do chat.
+#
+# TRAVAS:
+#   1. Só despacha depois de a mensagem existir no repositório (a leitura vem antes do pedido).
+#   2. O evento leva apenas `{pedido: "mensagem", origem: "aviso-chat"}` — nunca texto, id de
+#      conversa, e-mail ou credencial; o `run-name` do chat é público.
+#   3. Marca d'água em `MEMORIA/aviso-chat.json` + não empilha se já há run do chat na fila →
+#      sem disparo duplicado e sem ciclo (o chat não chama este workflow).
+#   4. O `schedule` do `chat.yml` e a cadeia `workflow_dispatch` de `varrer`/`sentinela` continuam
+#      valendo: isto é um caminho a mais, não substituto.
+#   5. Se o pedido falhar, o log diz o motivo e **não** afirma que o motor respondeu.
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: aviso-chat
+  cancel-in-progress: false
+
+jobs:
+  avisar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Ler a mensagem registrada e, se for o caso, pedir o run
+        env:
+          # O token do dono mantém o gate do chat.yml (actor == dono). Sem ele, cai no token do
+          # próprio workflow, e aí o gate só aceita porque o payload traz `origem: aviso-chat`.
+          GITHUB_TOKEN: ${{ secrets.PAT_MEMORIA || github.token }}
+          PAT_MEMORIA: ${{ secrets.PAT_MEMORIA }}
+          REPO_CONVERSAS: ${{ secrets.REPO_MEMORIA }}
+          REPO_ROBO: reboclbrank-max/motor
+        run: python3 avisar_novo.py --enviar
