@@ -5506,7 +5506,19 @@ def historico_da_conversa(numero, pular_id=None):
             break
         total += len(m["content"])
         recorte.append(m)
-    return list(reversed(recorte))
+    recorte = list(reversed(recorte))
+    # MEDIDO EM 14/12/2026: 3 das 288 conversas passam de MAX_HISTORICO (a #17 tem 139.697
+    # caracteres — 79.697 ficam de fora, com 81 mensagens do dono). O corte é necessário, mas
+    # SILENCIOSO ele engana: o modelo acha que viu a conversa inteira e responde como se a decisão
+    # antiga não existisse. Uma nota de uma linha torna a perda visível sem aumentar o custo.
+    fora = len(itens) - len(recorte)
+    if fora > 0:
+        recorte.insert(0, {"role": "user", "content":
+                           f"[NOTA DO SISTEMA, não é fala do dono] {fora} mensagem(ns) anterior(es) "
+                           f"desta conversa não couberam no histórico (teto de {MAX_HISTORICO} "
+                           f"caracteres). Se a resposta depender de decisão antiga, diga que não "
+                           f"está vendo o começo da conversa em vez de supor."})
+    return recorte
 
 
 def rastrear_entrega_trabalho(tipo, resultado, usos):
@@ -5684,20 +5696,66 @@ def _cache_e_informativo(texto):
     # Recibo/progresso pertence à origem; cache de texto nunca prova execução nova.
     return not bool(re.search(r"recibo do trabalho|entregue para revis[aã]o|salvo em|MEMORIA/entregas|\b[0-9a-f]{32}\b|\[\[TRABALHO:",texto or '',re.I))
 
-def cache_exato(pergunta):
-    """Resposta já guardada para a mesma pergunta (hash), ou None — sem motor nenhum."""
+def _conversa_da_entrada(entrada):
+    """Número da conversa onde a entrada do cache nasceu (None = não registrado)."""
+    n = (entrada or {}).get("n")
+    if n is None:
+        return None
+    try:
+        return int(n)
+    except (TypeError, ValueError):
+        return None
+
+
+def _entrada_do_cache(pergunta, conversa=None):
+    """Entrada do cache que serve a esta pergunta NESTA conversa (a mais recente), ou None.
+
+    POR QUE A CONVERSA IMPORTA (medido em 14/12/2026 com conversas fictícias): o cache era só
+    `hash(pergunta)`. A mesma pergunta feita em outra conversa recebia a resposta produzida na
+    primeira — com decisão, data e nome de outro assunto. Atalho que troca de assunto é pior que
+    espera. Agora só serve a entrada nascida na MESMA conversa; entrada antiga sem procedência
+    (`n`) não serve de atalho, e continua valendo só para o cérebro de reserva, que é rotulado.
+    """
     try:
         bruto = ler_remoto(ARQ_RESPOSTAS, "[]")
         entradas = json.loads(bruto) if bruto else []
         if not isinstance(entradas, list):
             return None
         h = hash_pergunta(pergunta)
-        for e in entradas:
-            if e.get("h") == h and _cache_e_informativo(e.get("r")):
-                return (e.get("r") or "").strip() or None
+        alvo = None if conversa is None else int(conversa)
+        for e in reversed(entradas):            # a mais recente primeiro
+            if not isinstance(e, dict) or e.get("h") != h:
+                continue
+            if not _cache_e_informativo(e.get("r")):
+                continue
+            nascida = _conversa_da_entrada(e)
+            if alvo is None:
+                if nascida is not None:
+                    continue
+            elif nascida != alvo:
+                de_onde = (f"da conversa #{nascida}" if nascida is not None
+                           else "sem conversa registrada")
+                log(f"cache: resposta {de_onde} ({e.get('em') or 'sem data'}) "
+                    f"não serve de atalho nesta conversa")
+                continue
+            return e
     except Exception:
         pass
     return None
+
+
+def cache_exato(pergunta, conversa=None):
+    """Resposta já guardada para a mesma pergunta, NESTA conversa — ou None, sem motor nenhum."""
+    e = _entrada_do_cache(pergunta, conversa)
+    return ((e.get("r") or "").strip() or None) if e else None
+
+
+def procedencia_do_cache(pergunta, conversa=None):
+    """Data (e conversa) da entrada que o atalho vai servir — para o rodapé dizer a verdade."""
+    e = _entrada_do_cache(pergunta, conversa)
+    if not e:
+        return None
+    return {"em": e.get("em") or "", "n": _conversa_da_entrada(e)}
 
 
 def carregar_placar():
@@ -5882,7 +5940,7 @@ def fila_respostas_adicionar(numero, texto, marca):
     return fila_respostas_salvar(itens)
 
 
-def registrar_resposta_cache(pergunta, resposta):
+def registrar_resposta_cache(pergunta, resposta, conversa=None):
     """Guarda (pergunta, resposta) no próprio arquivo — vira cérebro de reserva
     quando todos os motores online estão fora do ar (v3.8)."""
     try:
@@ -5899,8 +5957,14 @@ def registrar_resposta_cache(pergunta, resposta):
         if not isinstance(entradas, list):
             entradas = []
         entradas = [e for e in entradas if (e.get("p") or "").strip().lower() != pergunta.lower()]
-        entradas.append({"p": pergunta[:300], "r": resposta[:900],
-                        "em": agora().strftime("%Y-%m-%d %H:%M"), "h": hash_pergunta(pergunta)})
+        nova = {"p": pergunta[:300], "r": resposta[:900],
+                "em": agora().strftime("%Y-%m-%d %H:%M"), "h": hash_pergunta(pergunta)}
+        if conversa is not None:
+            try:
+                nova["n"] = int(conversa)      # procedência: de qual conversa esta resposta veio
+            except (TypeError, ValueError):
+                pass
+        entradas.append(nova)
         entradas = entradas[-MAX_RESPOSTAS_CACHE:]
         return escrever_remoto(ARQ_RESPOSTAS, json.dumps(entradas, ensure_ascii=False, indent=1),
                                "cache de respostas atualizado")
@@ -5909,9 +5973,27 @@ def registrar_resposta_cache(pergunta, resposta):
         return False
 
 
-def resposta_de_reserva(pergunta):
+def resposta_de_reserva(pergunta, conversa=None):
     """Cérebro de reserva: procura no próprio histórico a pergunta mais parecida.
-    Não usa motor nenhum — só o arquivo de memória do próprio agente (v3.8)."""
+    Não usa motor nenhum — só o arquivo de memória do próprio agente (v3.8).
+
+    Diferente do atalho, aqui a busca é POR PARECENÇA e pode atravessar conversas — é o último
+    recurso quando nenhum motor respondeu. Por isso a resposta vai sempre rotulada com data e
+    conversa de origem (ver `procedencia_da_reserva`): texto guardado não é autorização.
+    """
+    e = _entrada_de_reserva(pergunta)
+    return ((e.get("r") or "").strip() or None) if e else None
+
+
+def procedencia_da_reserva(pergunta):
+    """Data e conversa da resposta que o cérebro de reserva usaria — para o rodapé."""
+    e = _entrada_de_reserva(pergunta)
+    if not e:
+        return None
+    return {"em": e.get("em") or "", "n": _conversa_da_entrada(e)}
+
+
+def _entrada_de_reserva(pergunta):
     try:
         pergunta = (pergunta or "").strip()
         if len(pergunta) < 8:
@@ -5931,7 +6013,7 @@ def resposta_de_reserva(pergunta):
         alvo = fechadas[0]
         for e, p in zip(entradas, pares):
             if p.lower() == alvo:
-                return (e.get("r") or "").strip() or None
+                return e if (e.get("r") or "").strip() else None
     except Exception as e:
         log(f"cérebro de reserva: falha ({e})")
     return None
