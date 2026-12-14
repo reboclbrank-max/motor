@@ -321,6 +321,11 @@ def acrescentar_memoria(caminho, linha, titulo=None):
         try:
             gh("PUT", f"/repos/{REPO}/contents/{caminho}", dados)
             _gravar_local_memoria(caminho, novo, estrito=True)
+            # a memória mudou: o carimbo das decisões não vale mais (ver FONTES_DE_DECISAO)
+            try:
+                esquecer_fontes_de_decisao()
+            except Exception:
+                pass
             return True
         except RuntimeError as e:
             if "409" not in str(e) or tentativa == 2:
@@ -5706,6 +5711,33 @@ RE_DEPENDE_DA_DATA = re.compile(
 CACHE_VALIDADE_DIAS = 30     # acima disso a resposta guardada não serve de atalho, mesmo parada
 
 
+def _ler_memoria(caminho, padrao=""):
+    """Lê um arquivo da memória: primeiro o checkout local, depois o repositório (sem logar o caminho).
+
+    `ler` só enxerga o disco; no chat o repositório de memória não é checado out — só a API responde.
+    E o caminho de uma conversa tem número dentro, então NADA aqui pode ir para o log público.
+    """
+    try:
+        texto = ler(caminho, "")
+    except Exception:
+        texto = ""
+    if texto:
+        return texto
+    return _ler_remoto_sem_log(caminho, padrao)
+
+
+def _ler_remoto_sem_log(caminho, padrao=""):
+    if not GH_TOKEN:
+        return padrao          # sem token não há API: devolve o padrão em vez de tentar a rede
+    try:
+        info = gh("GET", f"/repos/{REPO}/contents/{caminho}")
+        if isinstance(info, dict) and info.get("content"):
+            return base64.b64decode(info["content"]).decode("utf-8").strip()
+    except Exception:
+        pass
+    return padrao
+
+
 def _impressao_da_conversa(numero):
     """Impressão da ÚLTIMA interação registrada da conversa — hash, nunca o texto.
 
@@ -5713,13 +5745,41 @@ def _impressao_da_conversa(numero):
     mudado (inclusive sem o dono repetir a pergunta) e o atalho não serve.
     """
     try:
-        texto = ler(f"MEMORIA/conversas/issue-{int(numero)}.md", "")
+        texto = _ler_memoria(f"MEMORIA/conversas/issue-{int(numero)}.md", "")
     except Exception:
         return None
     linhas = [l.strip() for l in (texto or "").splitlines() if l.strip()]
     if not linhas:
         return None
     return hashlib.sha256(linhas[-1].encode("utf-8")).hexdigest()[:16]
+
+
+# --- decisão que muda FORA da conversa (comando direto, anotação, regra nova) ----------------
+# O que vale como fonte de decisão na memória da casa. O hash do conjunto é o carimbo: mudou
+# qualquer linha de qualquer uma delas e o atalho antigo deixa de valer — sem ninguém avisar.
+FONTES_DE_DECISAO = ("MEMORIA/regras-da-loja.md", "MEMORIA/anotacoes.md", "MEMORIA/memoria-longa.md")
+_CARIMBO = {"valor": None, "quando": 0.0}
+
+
+def esquecer_fontes_de_decisao():
+    _CARIMBO["valor"], _CARIMBO["quando"] = None, 0.0
+
+
+def _hash_das_fontes_de_decisao():
+    """Carimbo (16 hex) do conteúdo atual das fontes de decisão — nunca o conteúdo."""
+    agora_mono = time.monotonic()
+    if _CARIMBO["valor"] and agora_mono - _CARIMBO["quando"] < 60:
+        return _CARIMBO["valor"]
+    partes = []
+    for caminho in FONTES_DE_DECISAO:
+        try:
+            conteudo = _ler_memoria(caminho, "") or ""
+        except Exception:
+            conteudo = ""
+        partes.append(hashlib.sha256(conteudo.encode("utf-8")).hexdigest()[:12])
+    valor = hashlib.sha256("|".join(partes).encode("utf-8")).hexdigest()[:16]
+    _CARIMBO["valor"], _CARIMBO["quando"] = valor, agora_mono
+    return valor
 
 
 def _idade_da_entrada(em):
@@ -5745,31 +5805,52 @@ def _hoje_local():
 
 
 def _conversa_da_entrada(entrada):
-    """Número da conversa onde a entrada do cache nasceu (None = não registrado)."""
-    n = (entrada or {}).get("n")
-    if n is None:
-        return None
     try:
-        return int(n)
+        valor = entrada.get("n")
+        return int(valor) if valor is not None else None
     except (TypeError, ValueError):
         return None
+
+
+def motivo_de_recusa(entrada, pergunta, conversa):
+    """Por que esta entrada NÃO pode ser usada nesta conversa — ou None, se pode.
+
+    Vale para os dois caminhos (atalho e cérebro de reserva), senão um deles fica mais frouxo que
+    o outro. O motivo é agregado: nunca traz número, data nem conteúdo.
+    """
+    if not isinstance(entrada, dict):
+        return "entrada ilegível"
+    if not _cache_e_informativo(entrada.get("r")):
+        return "resposta não serve de atalho"
+    alvo = None if conversa is None else int(conversa)
+    nascida = _conversa_da_entrada(entrada)
+    if alvo is None:
+        return "sem conversa informada"
+    if nascida is None:
+        return "resposta sem procedência"
+    if nascida != alvo:
+        return "resposta de outra conversa"
+    if (entrada.get("d") or "") != _hash_das_fontes_de_decisao():
+        return "decisão mudou fora da conversa"
+    dias, dia = _idade_da_entrada(entrada.get("em"))
+    if dias is None:
+        return "data ilegível"
+    if dias > CACHE_VALIDADE_DIAS:
+        return "resposta antiga demais"
+    if RE_DEPENDE_DA_DATA.search(pergunta or "") and dia != _hoje_local():
+        return "pergunta depende da data"
+    guardada = entrada.get("l")
+    atual = _impressao_da_conversa(alvo)
+    if not guardada or not atual or guardada != atual:
+        return "conversa mudou depois da resposta"
+    return None
 
 
 def _entrada_do_cache(pergunta, conversa=None):
     """Entrada do cache que serve a esta pergunta NESTA conversa (a mais recente), ou None.
 
-    Três portas, e cada uma nasceu de um defeito medido:
-
-    1. **conversa** (14/12/2026): o cache casava só `hash(pergunta)`. A mesma pergunta feita em
-       outra conversa recebia a resposta da primeira — com decisão, data e nome de outro assunto.
-    2. **conversa andou** (14/12/2026): se houve interação registrada DEPOIS da resposta guardada,
-       a decisão pode ter mudado **sem o dono repetir a pergunta** ("mude o prazo para 7 dias").
-       O atalho guarda a impressão da última interação e só serve se ela for a mesma.
-    3. **pergunta de calendário** (14/12/2026): "hoje", "esta semana", "ontem" mudam de resposta
-       sem ninguém avisar — só serve resposta do MESMO DIA local. E qualquer entrada acima de
-       `CACHE_VALIDADE_DIAS` fica de fora.
-
-    Nada disso imprime número de conversa nem data em log público: só o motivo, agregado.
+    Cada porta nasceu de um defeito medido — ver `motivo_de_recusa`:
+      conversa · decisão fora da conversa · data/calendário · conversa que andou.
     """
     try:
         bruto = ler_remoto(ARQ_RESPOSTAS, "[]")
@@ -5777,39 +5858,13 @@ def _entrada_do_cache(pergunta, conversa=None):
         if not isinstance(entradas, list):
             return None
         h = hash_pergunta(pergunta)
-        alvo = None if conversa is None else int(conversa)
         for e in reversed(entradas):            # a mais recente primeiro
             if not isinstance(e, dict) or e.get("h") != h:
                 continue
-            if not _cache_e_informativo(e.get("r")):
+            motivo = motivo_de_recusa(e, pergunta, conversa)
+            if motivo:
+                log(f"cache: não serviu como atalho (motivo: {motivo})")
                 continue
-            nascida = _conversa_da_entrada(e)
-            if alvo is not None:
-                if nascida is None:
-                    log("cache: não serviu como atalho (motivo: resposta sem procedência)")
-                    continue
-                if nascida != alvo:
-                    log("cache: não serviu como atalho (motivo: resposta de outra conversa)")
-                    continue
-                dias, dia = _idade_da_entrada(e.get("em"))
-                if dias is None:
-                    log("cache: não serviu como atalho (motivo: data ilegível)")
-                    continue
-                if dias > CACHE_VALIDADE_DIAS:
-                    log("cache: não serviu como atalho (motivo: resposta antiga demais)")
-                    continue
-                if RE_DEPENDE_DA_DATA.search(pergunta or ""):
-                    if dia != _hoje_local():
-                        log("cache: não serviu como atalho (motivo: pergunta depende da data)")
-                        continue
-                    # pergunta de calendário: só vale do mesmo dia e com a conversa parada
-                guardada = e.get("l")
-                atual = _impressao_da_conversa(alvo)
-                if not guardada or not atual or guardada != atual:
-                    log("cache: não serviu como atalho (motivo: conversa mudou depois da resposta)")
-                    continue
-            elif nascida is not None:
-                continue                        # sem conversa informada, entrada com origem não serve
             return e
     except Exception:
         pass
@@ -6037,6 +6092,9 @@ def registrar_resposta_cache(pergunta, resposta, conversa=None):
                 # impressão da última interação registrada: se a conversa andar depois, o atalho
                 # para de valer (a decisão pode ter mudado sem repetirem a pergunta)
                 nova["l"] = _impressao_da_conversa(conversa)
+                # carimbo das fontes de decisão no momento da resposta: se uma regra/anotação
+                # mudar depois (comando direto, anotação, outra fonte autorizada), o atalho cai
+                nova["d"] = _hash_das_fontes_de_decisao()
             except (TypeError, ValueError):
                 pass
         entradas.append(nova)
@@ -6049,48 +6107,49 @@ def registrar_resposta_cache(pergunta, resposta, conversa=None):
 
 
 def resposta_de_reserva(pergunta, conversa=None):
-    """Cérebro de reserva: procura no próprio histórico a pergunta mais parecida.
-    Não usa motor nenhum — só o arquivo de memória do próprio agente (v3.8).
+    """Cérebro de reserva: última tentativa quando nenhum motor respondeu.
 
-    Diferente do atalho, aqui a busca é POR PARECENÇA e pode atravessar conversas — é o último
-    recurso quando nenhum motor respondeu. Por isso a resposta vai sempre rotulada com data e
-    conversa de origem (ver `procedencia_da_reserva`): texto guardado não é autorização.
+    A busca é por PARECENÇA, mas a régua de validade é a mesma do atalho (`motivo_de_recusa`):
+    **mesma conversa**, decisão não mudou fora dela, data legível e recente, conversa parada.
+    Antes atravessava conversas e podia devolver assunto alheio; agora, sem conversa informada ou
+    sem procedência registrada, devolve None em vez de arriscar misturar assunto.
     """
-    e = _entrada_de_reserva(pergunta)
+    e = _entrada_de_reserva(pergunta, conversa)
     return ((e.get("r") or "").strip() or None) if e else None
 
 
-def procedencia_da_reserva(pergunta):
+def procedencia_da_reserva(pergunta, conversa=None):
     """Data e conversa da resposta que o cérebro de reserva usaria — para o rodapé."""
-    e = _entrada_de_reserva(pergunta)
+    e = _entrada_de_reserva(pergunta, conversa)
     if not e:
         return None
     return {"em": e.get("em") or "", "n": _conversa_da_entrada(e)}
 
 
-def _entrada_de_reserva(pergunta):
+def _entrada_de_reserva(pergunta, conversa=None):
     try:
         pergunta = (pergunta or "").strip()
-        if len(pergunta) < 8:
+        if len(pergunta) < 8 or conversa is None:
             return None
         bruto = ler_remoto(ARQ_RESPOSTAS, "[]")
         entradas = json.loads(bruto) if bruto else []
-        if isinstance(entradas,list):entradas=[e for e in entradas if isinstance(e,dict) and _cache_e_informativo(e.get("r"))]
         if not isinstance(entradas, list) or not entradas:
             return None
-        pares = [(e.get("p") or "").strip() for e in entradas]
-        pares = [p for p in pares if p]
-        if not pares:
+        entradas = [e for e in entradas if isinstance(e, dict) and (e.get("p") or "").strip()]
+        if not entradas:
             return None
-        fechadas = difflib.get_close_matches(pergunta.lower(), [p.lower() for p in pares], n=1, cutoff=0.62)
-        if not fechadas:
-            return None
-        alvo = fechadas[0]
-        for e, p in zip(entradas, pares):
-            if p.lower() == alvo:
+        fechadas = difflib.get_close_matches(pergunta.lower(),
+                                             [(e.get("p") or "").strip().lower() for e in entradas],
+                                             n=3, cutoff=0.62)
+        for alvo in fechadas:                   # da mais parecida para a menos
+            for e in reversed(entradas):
+                if (e.get("p") or "").strip().lower() != alvo:
+                    continue
+                if motivo_de_recusa(e, pergunta, conversa):
+                    continue                    # mesma régua do atalho: não mistura assunto
                 return e if (e.get("r") or "").strip() else None
     except Exception as e:
-        log(f"cérebro de reserva: falha ({e})")
+        log(f"cérebro de reserva: falha ({type(e).__name__})")
     return None
 
 

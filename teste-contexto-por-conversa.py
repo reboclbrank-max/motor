@@ -55,14 +55,17 @@ def _entrada(pergunta, resposta, conversa=None, impressao=None, em=None):
     if conversa is not None:
         e["n"] = conversa
         e["l"] = impressao
+        e["d"] = C._hash_das_fontes_de_decisao()      # carimbo das fontes de decisão
     return e
 
 
 class Base(unittest.TestCase):
     def setUp(self):
         self.logs_ditos = []
-        self._orig = {n: getattr(C, n) for n in ("log", "ler", "ler_remoto")}
+        self._orig = {n: getattr(C, n) for n in ("log", "ler", "ler_remoto", "_ler_remoto_sem_log")}
         C.log = lambda m: self.logs_ditos.append(str(m))
+        C._ler_remoto_sem_log = lambda caminho, padrao="": padrao   # nada de rede nos testes
+        C.esquecer_fontes_de_decisao()
 
     def tearDown(self):
         for nome, valor in self._orig.items():
@@ -185,10 +188,16 @@ class AssuntosParecidosEmConversasDiferentes(Base):
             self.assertIsNone(C.cache_exato(PERGUNTA, 17))
         self.assertTrue(any("sem procedência" in d for d in self.logs_ditos), self.logs_ditos)
 
-    def test_legado_continua_no_cerebro_de_reserva(self):
+    def test_legado_nao_vai_para_a_reserva_sem_procedencia(self):
+        """Mudou no 3º ciclo: sem saber de que conversa veio, a reserva NÃO mostra a resposta.
+
+        Antes o cérebro de reserva atravessava conversas e só rotulava; o dono pediu que não
+        misture assunto sem autorização — e procedência desconhecida não é autorização.
+        """
         self.cenario({17: LOG_17}, {})
         with patch.object(C, "ler_remoto", return_value=json.dumps([_entrada(PERGUNTA, RESP_DA_17)])):
-            self.assertEqual(C.resposta_de_reserva(PERGUNTA), RESP_DA_17)
+            self.assertIsNone(C.resposta_de_reserva(PERGUNTA, 17))
+            self.assertIsNone(C.resposta_de_reserva(PERGUNTA))
 
 
 # ============================================================ 5. log público

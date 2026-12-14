@@ -19,6 +19,9 @@ def fake_escrever(caminho, conteudo, mensagem=""):
 
 
 C.escrever_remoto = fake_escrever
+# memória fictícia: o atalho agora exige conversa (n), conversa parada (l) e carimbo (d).
+store["MEMORIA/conversas/issue-1.md"] = "# Conversa #1\n\n- **10/12 09:00** — dono: x → eu: y."
+C._ler_memoria = lambda caminho, padrao="": store.get(caminho, padrao)
 
 ok = True
 
@@ -37,9 +40,10 @@ check("categoria criativa", C.categoria_da_pergunta("escreva uma história sobre
 
 # ---- hash + cache exato ----
 check("hash determinista", C.hash_pergunta("  Olá,   Mundo! ") == C.hash_pergunta("olá, mundo!"))
-C.registrar_resposta_cache("como faço backup do meu jogo?", "Compacte a pasta e suba no itch.")
-check("cache exato acha", C.cache_exato("Como faço backup do meu jogo?") == "Compacte a pasta e suba no itch.")
-check("cache exato não acha outra", C.cache_exato("qual a capital da frança?") is None)
+C.registrar_resposta_cache("como faço backup do meu jogo?", "Compacte a pasta e suba no itch.", 1)
+check("cache exato acha", C.cache_exato("Como faço backup do meu jogo?", 1) == "Compacte a pasta e suba no itch.")
+check("cache exato não acha outra", C.cache_exato("qual a capital da frança?", 1) is None)
+check("cache exato sem conversa não serve", C.cache_exato("Como faço backup do meu jogo?") is None)
 dados = json.loads(store[C.ARQ_RESPOSTAS])
 check("entrada guarda hash", any(e.get("h") == C.hash_pergunta("como faço backup do meu jogo?") for e in dados))
 

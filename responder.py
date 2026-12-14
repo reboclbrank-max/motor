@@ -1475,9 +1475,11 @@ def _principal_com_origem(dados):
         else:
             reserva, procedencia = None, None
             try:
-                reserva = C.resposta_de_reserva(texto)
+                # a reserva respeita a conversa: só serve resposta DESTA conversa, com a
+                # decisão ainda intacta (mesma régua do atalho — ver comum.motivo_de_recusa)
+                reserva = C.resposta_de_reserva(texto, numero)
                 if reserva:
-                    procedencia = C.procedencia_da_reserva(texto)
+                    procedencia = C.procedencia_da_reserva(texto, numero)
             except Exception as e:
                 C.log(f"cérebro de reserva indisponível: {e}")
             garantir_pendencia(numero, texto, marca)
