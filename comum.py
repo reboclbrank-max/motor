@@ -4149,6 +4149,190 @@ AVISO_SEM_EXECUCAO = ("⚠️ O motor local não tem ferramenta: nada foi execut
 AVISO_SEM_CREDENCIAL = ("⚠️ O assistente não pede nem repassa senha, token ou chave no chat. "
                         "Troca de senha é feita pelo dono no painel.")
 
+# ──────────────────────────────────────────────── eco do motor local (contexto e instruções)
+# OBSERVADO nos textos CRUS do motor local guardados em /home/user/provas-resposta
+# (Qwen2.5-1.5B-Instruct Q4, 13/12/2026): com o bloco de contexto no pedido, o modelo devolve o
+# PRÓPRIO BLOCO antes de responder — título "### EM ABERTO", lista copiada e, em um caso, só a
+# regra do sistema ("Nunca invente número, fato ou link…") no lugar da resposta. O dono recebia
+# o prompt de volta. A limpeza abaixo foi medida sobre aquelas respostas cruas (medir-eco.py).
+#
+# A regra aqui é estreita de propósito:
+#   - some o que é ESTRUTURA do prompt (cabeçalho do contexto, títulos "### …", delimitadores de
+#     regras, a linha "Pergunta do dono:", as REGRAS numeradas do sistema);
+#   - some cópia LONGA e contínua do contexto (>= 25 palavras seguidas): isso é bloco ecoado;
+#   - NÃO some citação curta (a frase de fato com número e data continua, mesmo copiada: é a
+#     resposta útil), nem número, nem data;
+#   - se o dono PEDIU a citação ("cite", "repita", "transcreva", "o que diz a regra"), nada é
+#     removido — citar instrução é a resposta certa nesse caso.
+RE_PEDE_CITACAO = re.compile(
+    r"(?i)\b(?:cite|cit[ae]r?|cita[çc][ãa]o|repita|repetir|transcreva|transcrever|copie|copiar"
+    r"|qual (?:[ée] )?a instru[çc][ãa]o"
+    r"|quais (?:s[ãa]o )?(?:as )?(?:suas |tuas )?(?:regras|instru[çc][õo]es)"
+    r"|regra\s+\d|instru[çc][ãa]o\s+\d"
+    r"|o que (?:diz|mandam?|dizem) (?:a |as |o |os )?"
+    r"(?:regra|regras|instru[çc][ãa]o|instru[çc][õo]es|prompt)"
+    r"|mostre (?:o|a|as|os) (?:texto|regra|regras|instru[çc][ãa]o|instru[çc][õo]es|prompt))"
+    r"|(?:mostre|exiba|imprima|imprimir)\b[^?]{0,40}\b(?:contexto|bloco|prompt|instru)")
+
+# Linhas que são ESTRUTURA do prompt (não conteúdo): eco delas é ruído, sempre.
+ECO_ESTRUTURA = (
+    "FATOS DA CASA",
+    "Contexto histórico da casa",
+    "Contexto da casa (referência",
+    "Pergunta do dono:",
+    "[REGRAS DA LOJA",
+    "[FIM DAS REGRAS DA LOJA]",
+    "REGRAS QUE NÃO SE NEGOCIAM:",
+    "Você é o assistente do Estúdio Rebocl Brank",
+    "Pedido do dono",
+)
+ECO_CERCA = re.compile(r"^\s*(```|~~~)")
+ECO_JANELA_SISTEMA = 6      # cópia contínua do system a partir daqui é instrução, não resposta
+ECO_JANELA_CONTEXTO = 25    # cópia contínua do contexto a partir daqui é bloco, não citação
+ECO_FRACAO_LINHA = 0.5      # linha com mais da metade em eco sai inteira (não deixa caco)
+
+
+def _palavras_para_eco(texto):
+    return re.findall(r"[0-9a-zà-ÿ]+", str(texto or "").lower())
+
+
+def _copiou_trecho(frase, referencia, janela):
+    """A frase contém `janela` palavras seguidas idênticas a um trecho da referência?"""
+    p = _palavras_para_eco(frase)
+    if len(p) < janela or len(referencia) < janela:
+        return False
+    vistos = {tuple(referencia[i:i + janela]) for i in range(len(referencia) - janela + 1)}
+    for i in range(len(p) - janela + 1):
+        if tuple(p[i:i + janela]) in vistos:
+            return True
+    return False
+
+
+_ECO_TITULOS_CASA = None
+
+
+def _titulos_da_casa():
+    """Os títulos de seção do bloco da casa (`contexto_vivo.TITULOS`), em minúsculas."""
+    global _ECO_TITULOS_CASA
+    if _ECO_TITULOS_CASA is None:
+        try:
+            import contexto_vivo as _v
+            _ECO_TITULOS_CASA = tuple(str(t).strip().lower()
+                                      for t in (getattr(_v, "TITULOS", {}) or {}).values())
+        except Exception:
+            _ECO_TITULOS_CASA = ()
+    return _ECO_TITULOS_CASA
+
+
+def _titulo_do_prompt(frase, textos):
+    """Título markdown que é do prompt? Se não é, é título do próprio modelo (ex.:
+    "### 1. Introdução" de um arquivo que ele mesmo escreveu) e NÃO pode sair.
+
+    Vale como eco: título que aparece no prompt recebido (contexto ou system) e título que é
+    seção fixa da casa — o segundo caso cobre quando o contexto não veio junto (ex.: !local).
+    """
+    m = re.match(r"^\s*#{1,6}\s*(.+?)\s*$", frase)
+    if not m:
+        return False
+    titulo = m.group(1).strip().rstrip(":").lower()
+    if len(titulo) < 4:
+        return False
+    if any(titulo in t for t in textos if t):
+        return True
+    return any(t in titulo or titulo in t for t in _titulos_da_casa() if len(t) >= 6)
+
+
+def _sem_marcacao(linha):
+    """Tira marcação de markdown e numeração do começo: "#### **1. X**" -> "X"."""
+    limpa = str(linha or "").strip()
+    for _ in range(4):
+        limpa = re.sub(r"^(?:#{1,6}|\*\*|__|\*|-|>|\d{1,2}[.)])\s*", "", limpa).strip()
+    return limpa.lstrip("*_ ").strip()
+
+
+def _rotulo_estrutura(linha, p_sistema, sistema_txt, contexto_txt):
+    """Devolve o aviso se a linha é estrutura do prompt; None se é conteúdo."""
+    limpa = linha.strip()
+    if any(limpa.startswith(marca) for marca in ECO_ESTRUTURA):
+        return "eco de estrutura do prompt removido"
+    if any(_sem_marcacao(limpa).startswith(marca) for marca in ECO_ESTRUTURA):
+        return "eco de estrutura do prompt removido"
+    if _titulo_do_prompt(limpa, (contexto_txt, sistema_txt)):
+        return "eco de estrutura do prompt removido"
+    if re.match(r"^\d{1,2}[.)]\s", limpa) and _copiou_trecho(limpa, p_sistema, ECO_JANELA_SISTEMA):
+        return "eco de instrução removido"
+    return None
+
+
+def _colapsar_fora_de_cerca(linhas):
+    saida, seguidos, dentro = [], 0, False
+    for linha in linhas:
+        if ECO_CERCA.match(linha):
+            dentro = not dentro
+        if not dentro and not linha.strip():
+            seguidos += 1
+            if seguidos >= 2:
+                continue
+        else:
+            seguidos = 0
+        saida.append(linha)
+    return saida
+
+
+def tirar_eco_local(texto, pergunta="", system="", contexto=""):
+    """Tira do texto do motor local o eco do prompt. Devolve (texto, avisos).
+
+    Não é filtro de qualidade: é para o dono não receber de volta o bloco que ele já tem.
+    O que NÃO é tocado: texto dentro de bloco de código, título e frase do próprio modelo,
+    citação curta, número e data — e nada, quando o dono pediu a citação.
+    """
+    original = str(texto or "")
+    if not original.strip():
+        return original, []
+    if RE_PEDE_CITACAO.search(str(pergunta or "")):
+        return original, ["eco mantido: o dono pediu a citação"]
+    p_sistema = _palavras_para_eco(system)
+    p_contexto = _palavras_para_eco(contexto)
+    sistema_txt, contexto_txt = str(system or "").lower(), str(contexto or "").lower()
+    saida, avisos, dentro_cerca = [], [], False
+    for linha in original.split("\n"):
+        if ECO_CERCA.match(linha):
+            dentro_cerca = not dentro_cerca
+            saida.append(linha)
+            continue
+        if dentro_cerca or not linha.strip():
+            saida.append(linha)
+            continue
+        rotulo = _rotulo_estrutura(linha, p_sistema, sistema_txt, contexto_txt)
+        if rotulo:
+            avisos.append(rotulo)
+            continue
+        partes = [p for p in re.split(r"(?<=[.!?])\s+", linha) if p.strip()]
+        ficaram, removidas = [], 0
+        for parte in partes:
+            if _copiou_trecho(parte, p_sistema, ECO_JANELA_SISTEMA):
+                removidas += len(_palavras_para_eco(parte))
+                avisos.append("eco de instrução removido")
+                continue
+            if _copiou_trecho(parte, p_contexto, ECO_JANELA_CONTEXTO):
+                removidas += len(_palavras_para_eco(parte))
+                avisos.append("eco de bloco de contexto removido")
+                continue
+            ficaram.append(parte)
+        if not removidas:
+            saida.append(linha)
+            continue
+        total = len(_palavras_para_eco(linha))
+        resto = " ".join(p.strip() for p in ficaram).strip()
+        if not resto or len(_palavras_para_eco(resto)) < 3 or removidas > total * ECO_FRACAO_LINHA:
+            continue          # a linha era (quase) toda eco: sai inteira, sem deixar caco
+        recuo = linha[:len(linha) - len(linha.lstrip())]
+        saida.append(recuo + resto)
+    corpo = "\n".join(_colapsar_fora_de_cerca(saida)).strip()
+    if not corpo:
+        avisos.append("resposta era só eco do prompt")
+    return corpo, avisos
+
 
 def guardar_resposta_local(texto):
     """Blinda a fala do motor local: nada de execução sem prova nem pedido de credencial.
@@ -4700,12 +4884,24 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
             _texto, _padrao = _ml.responder(_pergunta, montar_system_local(),
                                             contexto=8192, max_tokens=300)
             if _texto:
+                # ECO PRIMEIRO (13/12/2026): o 1.5B devolvia o bloco "FATOS DA CASA" e o prompt
+                # de sistema antes de responder. Some só estrutura/cópia longa; citação curta,
+                # número e data ficam — e nada é removido se o dono pediu a citação.
+                _texto, _avisos_eco = tirar_eco_local(_texto, pergunta=_pergunta,
+                                                      system=montar_system_local())
+                if _avisos_eco:
+                    log("motor local: " + "; ".join(sorted(set(_avisos_eco))))
+            if _texto:
                 _texto, _avisos = guardar_resposta_local(_texto)
                 if _avisos:
                     log("motor local: " + "; ".join(sorted(set(_avisos))))
+            if _texto:
                 log("respondido pelo MOTOR LOCAL (nenhum motor remoto respondeu)")
                 return _texto, "motor local (sem cota)", None
-            log(f"motor local não respondeu: {_motivo}")
+            # `_padrao` é o motivo que o motor local devolveu; `_motivo` não existe neste escopo
+            # (era NameError engolido pelo except abaixo, escondendo o motivo real).
+            log(f"motor local não respondeu: {_padrao or 'sem texto utilizável'}")
+            log("motor local: nada foi publicado no lugar (o prompt não volta para o dono)")
     except Exception as e:
         log(f"motor local indisponível: {str(e)[:100]}")
     if sem_aprovacao or tentados:
