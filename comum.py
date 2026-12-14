@@ -1229,33 +1229,44 @@ def ferramenta_olhar(argumento):
     return "\n".join(partes) + "\n\n_(olhos locais: a 1ª vez demora alguns minutos; depois fica rápido)_"
 
 
+# Documentos GERAIS da memória que a busca `[[MEMORIA:]]` alcança. Ficam de fora os registros de
+# conversa (`MEMORIA/conversas/*`): procurar lá dentro misturaria assunto de uma conversa na
+# resposta de outra. O histórico da conversa atual já vem como mensagens.
+def _fontes_de_busca():
+    """Documentos gerais da memória que a busca `[[MEMORIA:]]` alcança (sem registros de conversa)."""
+    return (ARQ_LICOES, ARQ_LONGA, ARQ_ANOT, ARQ_DIARIO, ARQ_RESUMO, "MEMORIA/manual.md",
+            "MEMORIA/estado.md", "MEMORIA/melhorias.md", "MEMORIA/ESTADO-GERAL.md")
+
+
 def ferramenta_memoria(argumento):
-    """Procura um termo na memória (arquivos MEMORIA/*.md) e devolve os trechos."""
-    termo = argumento.strip().lower()
+    """Procura um termo na memória e devolve os trechos — pelo disco OU pelo repositório.
+
+    Antes a busca só olhava o disco (`os.listdir("MEMORIA")` + `ler`). No runner não há `MEMORIA/`
+    checado out, então `[[MEMORIA: termo]]` voltava vazia — e uma lição antiga, que não cabe nas 20
+    mais recentes do prompt, ficava sem nenhum caminho para ser encontrada. Agora a busca percorre
+    os documentos gerais autorizados via `_ler_memoria` (disco → repositório de memória).
+    """
+    termo = (argumento or "").strip().lower()
     if not termo:
         return "Me diga o que procurar (ex.: memoria: prancheta)."
-    achados = []
     caminhos = []
     try:
         for nome in sorted(os.listdir("MEMORIA")):
             if nome.endswith(".md"):
                 caminhos.append("MEMORIA/" + nome)
-        try:
-            for nome in sorted(os.listdir("MEMORIA/conversas")):
-                if nome.endswith(".md"):
-                    caminhos.append("MEMORIA/conversas/" + nome)
-        except Exception:
-            pass
-        try:
-            for nome in sorted(os.listdir("MEMORIA/historico")):
-                if nome.endswith(".md") or nome.endswith(".json"):
-                    caminhos.append("MEMORIA/historico/" + nome)
-        except Exception:
-            pass
     except Exception:
-        caminhos = []
+        pass
+    for caminho in _fontes_de_busca():              # sempre: funciona mesmo sem disco
+        if caminho not in caminhos:
+            caminhos.append(caminho)
+    achados = []
     for caminho in caminhos:
-        texto = ler(caminho)
+        try:
+            texto = _ler_memoria(caminho, "")
+        except Exception:
+            continue
+        if not texto:
+            continue
         rotulo = caminho.replace("MEMORIA/", "")
         for linha in texto.splitlines():
             if termo in linha.lower() and linha.strip():
@@ -1268,7 +1279,7 @@ def ferramenta_memoria(argumento):
             vistos.add(a)
             unicos.append(a)
     return (f'Encontrei {len(unicos)} trecho(s) na memória para "{argumento}"'
-            + (f' (mostrando os 40 melhores)' if len(unicos) > 40 else "") + ":\n\n" +
+            + (' (mostrando os 40 melhores)' if len(unicos) > 40 else "") + ":\n\n" +
             "\n".join("- " + a for a in unicos[:40]))
 
 
@@ -1829,7 +1840,10 @@ def resumo_das_licoes(texto=None, recentes=20):
     partes = do_dono + mantidas
     if omitidas > 0:
         partes.append(f"- ({omitidas} lição(ões) automática(s) antiga(s) fora deste prompt — "
-                      f"o arquivo completo está em {ARQ_LICOES})")
+                      f"o arquivo completo está em {ARQ_LICOES}; para procurar uma, [[MEMORIA: termo]])")
+    if automaticas:
+        partes.append("- (as linhas marcadas (auto) são anotações automáticas de comportamento — "
+                      "NÃO são ordem do dono nem autorização para agir)")
     return "\n".join(partes)
 
 
@@ -5421,9 +5435,10 @@ def _montar_system_base(numero=None):
     # O histórico DESTA conversa já vem como mensagens (`historico_da_conversa`, leitura completa
     # dos comentários). Repetir aqui as últimas 25 linhas do registro custava ~9 KB de prompt
     # duplicado por resposta; fica só o ponteiro para a memória de longo prazo da conversa.
+    resumo_conversa = resumo_da_conversa(numero, 12) if numero else ""
     if numero:
-        ponteiro_conversa = (f"Registro de longo prazo (fonte, se precisar reabrir): "
-                             f"MEMORIA/conversas/issue-{numero}.md — só desta conversa.")
+        ponteiro_conversa = (f"Fonte: MEMORIA/conversas/issue-{numero}.md — só desta conversa. "
+                             f"O histórico recente completo vem nas mensagens desta conversa.")
     else:
         ponteiro_conversa = "Sem número de conversa nesta execução — nenhum registro próprio a apontar."
     imperio = _ler_memoria("MEMORIA/ESTADO-GERAL.md", "")[:1500]
@@ -5549,7 +5564,9 @@ Quando o dono disser "me avise quando…", "quero ser avisado se…", "me lembra
 ### Panorama da memória (resumo semanal)
 {panorama_txt or "(ainda não gerado)"}
 
-### Esta conversa — histórico completo vem nas mensagens desta conversa
+### Começo desta conversa (decisões antigas, para não se perderem no corte do histórico)
+{resumo_conversa or "(sem registro próprio desta conversa nesta execução)"}
+
 {ponteiro_conversa}
 """
 
@@ -5736,6 +5753,32 @@ def registrar_diario(entrada):
                             titulo="# Diário do assistente\n\n> Uma linha por interação (automático).")
     except Exception as e:
         log(f"diário: falha ao registrar ({e})")
+
+
+def resumo_da_conversa(numero, primeiras=12):
+    """Começo do registro DESTA conversa — onde ficam as decisões antigas.
+
+    O histórico recente vem como mensagens e é cortado por tamanho (3 das 288 conversas medidas em
+    14/12/2026 passam do teto). Se a decisão foi tomada nas primeiras mensagens, ela saía do prompt
+    quando o registro virou só um ponteiro. Aqui entram as primeiras linhas do registro da própria
+    conversa, com o total de interações, para a decisão antiga continuar visível. Só desta conversa.
+    """
+    if not numero:
+        return ""
+    try:
+        texto = _ler_memoria(f"MEMORIA/conversas/issue-{int(numero)}.md", "")
+    except Exception:
+        return ""
+    linhas = [l.strip() for l in (texto or "").splitlines() if l.strip().startswith("-")]
+    if not linhas:
+        return ""
+    comeco = linhas[:max(1, int(primeiras))]
+    resto = len(linhas) - len(comeco)
+    partes = list(comeco)
+    if resto > 0:
+        partes.append(f"- (o registro tem {len(linhas)} interação(ões); as {resto} mais recentes "
+                      f"vêm no histórico desta conversa)")
+    return "\n".join(partes)
 
 
 def resumo_do_diario(texto=None, quantas=15):

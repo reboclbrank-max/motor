@@ -149,25 +149,58 @@ class GravarSemRepetir(Base):
 
 # ============================================================ 3. oficina e rotina
 class OficinaSemFalaCrua(Base):
-    def test_prompt_da_oficina_nao_tem_fala_nem_pergunta_crua(self):
+    """A oficina recebe contagem de TODAS as pendências e o contexto de UMA conversa só.
+
+    Só contagem não deixa propor a ferramenta certa (ela precisa saber o que ficou sem resposta);
+    misturar conversas está fora. Então: a pendência MAIS ANTIGA traz o contexto da própria
+    conversa dela — uma só, sem cópia nova.
+    """
+
+    REG5 = "# Conversa #5\n\n- **12/12 09:00** — dono: REGISTRO-5-MARCADOR como faço backup? → eu: não sei"
+    REG6 = "# Conversa #6\n\n- **13/12 09:00** — dono: REGISTRO-6-MARCADOR qual o clima? → eu: não sei"
+
+    def _prompt(self, memoria=None, fila=None):
         import oficina as O
-        enviados = {}
+        if memoria is None:
+            memoria = {"MEMORIA/conversas/issue-5.md": self.REG5,
+                       "MEMORIA/conversas/issue-6.md": self.REG6}
+        memoria = dict(memoria)
+        fila = fila if fila is not None else FILA
+        C._ler_memoria = lambda caminho, padrao="": memoria.get(str(caminho), padrao)
         C.ler_remoto = lambda caminho, padrao="": {
             "MEMORIA/melhorias.md": "- MELHORIA-MARCADOR: revisar backup",
-            C.ARQ_DIARIO: DIARIO, C.ARQ_FILA_RESPOSTAS: FILA}.get(caminho, padrao)
+            C.ARQ_DIARIO: DIARIO, C.ARQ_FILA_RESPOSTAS: fila}.get(caminho, padrao)
+        enviados = {}
 
         def chamar(mensagens, *a, **k):
             enviados["p"] = mensagens[0]["content"]
             return ("NOME: x\nPOR QUÊ: y\nCODIGO:\n```python\n# fim\n```", "Motor Fictício", None)
         C.chamar_llm = chamar
         O.propor_ferramenta()
-        p = enviados["p"]
-        for marcador in ("FALA-17-MARCADOR", "FALA-42-MARCADOR", "RESPOSTA-17", "RESPOSTA-42",
-                         "PERGUNTA-CRUA-MARCADOR"):
+        return enviados["p"]
+
+    def test_contexto_da_pendencia_mais_antiga_entra_so_ela(self):
+        p = self._prompt()
+        self.assertIn("REGISTRO-5-MARCADOR", p)            # a mais antiga: contexto dela
+        self.assertNotIn("REGISTRO-6-MARCADOR", p)         # a outra conversa: fora
+        self.assertIn("2 pergunta(s) pendente(s)", p)      # contagem de todas continua
+        self.assertIn("MELHORIA-MARCADOR", p)              # memória autorizada continua
+
+    def test_diario_continua_so_contagem(self):
+        p = self._prompt()
+        for marcador in ("FALA-17-MARCADOR", "FALA-42-MARCADOR", "RESPOSTA-17", "RESPOSTA-42"):
             self.assertNotIn(marcador, p, marcador)
-        self.assertIn("MELHORIA-MARCADOR", p)          # memória autorizada continua
-        self.assertIn("2 pergunta(s) pendente(s)", p)  # utilidade preservada em contagem
         self.assertIn("interações registradas", p)
+
+    def test_sem_registro_usa_so_o_texto_da_pendencia_mais_antiga(self):
+        p = self._prompt(memoria={})                       # nenhum registro acessível
+        self.assertIn("PERGUNTA-CRUA-MARCADOR como faço backup?", p)   # a mais antiga só
+        self.assertNotIn("PERGUNTA-CRUA-MARCADOR 2", p)               # a segunda: fora
+        self.assertIn("registro da conversa indisponível", p)          # limite declarado
+
+    def test_fila_vazia_nao_inventa(self):
+        p = self._prompt(fila="[]")
+        self.assertIn("nenhuma pergunta pendente", p)
 
 
 class RotinaSemFalaCrua(Base):

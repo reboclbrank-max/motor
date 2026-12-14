@@ -14,17 +14,23 @@ ARQ_OFICINA = "MEMORIA/oficina/index.md"
 
 
 def _resumo_da_fila():
-    """A fila de perguntas sem resposta, em contagem — sem texto de pergunta."""
+    """Fila pendente: contagem de todas + o contexto necessário de UMA conversa (a mais antiga).
+
+    Só contagem não deixa a oficina propor a ferramenta certa (ela precisa saber o que ficou sem
+    resposta). Mas misturar falas de conversas diferentes está fora. Solução: contagem de todas e,
+    para a pendência MAIS ANTIGA, o contexto lido do registro da PRÓPRIA conversa dela — uma
+    conversa só, sem cópia nova em arquivo nenhum. Se esse registro não estiver acessível, entra só
+    o texto daquela pendência (mesma conversa), e o limite fica declarado.
+    """
     try:
         itens = json.loads(C.ler_remoto(C.ARQ_FILA_RESPOSTAS, "[]") or "[]")
     except Exception:
         return "fila ilegível nesta execução"
-    if not isinstance(itens, list) or not itens:
+    itens = [i for i in itens if isinstance(i, dict)] if isinstance(itens, list) else []
+    if not itens:
         return "nenhuma pergunta pendente"
     tipos = {}
     for item in itens:
-        if not isinstance(item, dict):
-            continue
         try:
             tipo = C.categoria_da_pergunta(item.get("texto") or "")
         except Exception:
@@ -32,10 +38,31 @@ def _resumo_da_fila():
         tipos[tipo] = tipos.get(tipo, 0) + 1
     partes = [f"{len(itens)} pergunta(s) pendente(s)",
               "tipos: " + ", ".join(f"{k} ({v})" for k, v in sorted(tipos.items()))]
-    datas = sorted(str(i.get("em") or "")[:10] for i in itens if isinstance(i, dict) and i.get("em"))
-    if datas:
-        partes.append(f"mais antiga: {datas[0]}")
-    return "\n".join("- " + p for p in partes)
+
+    antiga = min(itens, key=lambda i: str(i.get("em") or "9999"))
+    numero = antiga.get("numero")
+    contexto, de_onde = "", "nenhum contexto disponível"
+    if numero:
+        try:
+            registro = C._ler_memoria(f"MEMORIA/conversas/issue-{int(numero)}.md", "")
+        except Exception:
+            registro = ""
+        linhas = [l.strip() for l in (registro or "").splitlines() if l.strip().startswith("-")]
+        if linhas:
+            contexto = "\n".join(linhas[-6:])
+            de_onde = "registro da própria conversa da pendência"
+    if not contexto:
+        texto = str(antiga.get("texto") or "").strip()
+        if texto:
+            contexto = "- pendência sem resposta: " + texto[:400]
+            de_onde = "texto da própria pendência (registro da conversa indisponível)"
+
+    partes.append(f"pendência mais antiga: de {str(antiga.get('em') or 'data não registrada')[:10]} "
+                  f"— contexto de {de_onde}")
+    bloco = "\n".join("- " + p for p in partes)
+    if contexto:
+        bloco += "\n" + contexto[:900]
+    return bloco
 
 
 def propor_ferramenta():
