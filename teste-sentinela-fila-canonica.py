@@ -29,13 +29,13 @@ class Fila(unittest.TestCase):
  def test_escopo_bloqueia_efeitos_antes_de_qualquer_chamada(self):
   import casa,trabalhos
   pedido='<!--escopo:leitura-operacional-->\nconferir operação sem publicar'
-  with trabalhos.contexto_mensagem(100,'a100',pedido),patch.object(S.C,'gh') as gh,patch.object(S.C,'_ferramenta_repo') as repo:
+  with trabalhos.contexto_mensagem(100,'a100',pedido,autoria=True),patch.object(S.C,'gh') as gh,patch.object(S.C,'_ferramenta_repo') as repo:
    for tipo,arg in [('PUBLICAR',''),('EMAIL','teste'),('DIAGNOSTICAR',''),('PLANTAR','x'),('REPO','agente/MEMORIA/segredo'),('REPO','motor/../agente'),('TRABALHO',json.dumps({'acao':'status','id':'outro'}))]:
     with self.assertRaises(PermissionError):S.C.executar_ferramenta(tipo,arg)
    gh.assert_not_called();repo.assert_not_called();self.assertIn('BLOQUEADO',casa.disparar('publicar'))
  def test_trabalho_da_origem_autorizado(self):
   import trabalhos
-  with trabalhos.contexto_mensagem(100,'a100','<!--escopo:leitura-operacional-->objetivo'),patch.object(trabalhos,'executar',return_value='ok') as e:
+  with trabalhos.contexto_mensagem(100,'a100','<!--escopo:leitura-operacional-->objetivo',autoria=True),patch.object(trabalhos,'executar',return_value='ok') as e:
    self.assertEqual(S.C.executar_ferramenta('TRABALHO',json.dumps({'acao':'criar','objetivo':'ler','etapas':['ler']})),'ok');e.assert_called_once()
  def test_recuperacao_usa_fila_atual_e_nao_rerun_antigo(self):
   agora=datetime.datetime(2026,11,1,tzinfo=datetime.timezone.utc);calls=[]

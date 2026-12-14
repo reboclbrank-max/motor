@@ -5,8 +5,11 @@ Não substitui as permissões do token nem é sandbox de Python.
 import re
 from intencao_operacional import normalizar
 TIPOS={'EMAIL','PUBLICAR','PLANTAR','DIAGNOSTICAR','MEDIR'}
-def permitido(tipo,arg,pedido,publicar_autorizado=False):
+def permitido(tipo,arg,pedido,publicar_autorizado=False,*,autoria_confiavel):
+ # AUTORIA OBRIGATÓRIA (ciclo 9): efeito externo só com pedido de autoria conferida. Leitura
+ # (tipo fora de TIPOS) não depende disso — resposta e rascunho seguem livres.
  if tipo not in TIPOS:return True
+ if not autoria_confiavel:return False
  s=normalizar(str(pedido or '').strip());s=re.sub(r'^(?:por favor[, ]+|voce pode |pode |quero que voce |quero que )','',s);s=s.lstrip('/!')
  if tipo=='PUBLICAR':return bool(publicar_autorizado)
  if tipo=='EMAIL':

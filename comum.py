@@ -3281,7 +3281,8 @@ def executar_ferramenta(tipo, argumento):
     argumento = argumento.strip().strip('"“”\'')
     _autorizar_leitura_operacional(tipo,argumento)
     import casa,autorizacao_efeitos as A
-    if not A.permitido(tipo,argumento,casa.pedido_atual(),casa.pedido_explicito()):
+    if not A.permitido(tipo,argumento,casa.pedido_atual(),casa.pedido_explicito(),
+                      autoria_confiavel=casa.autoria_confiavel()):
         return "⛔ Ação exige pedido explícito do dono nesta mensagem; nenhum efeito foi executado."
     if tipo == "TRABALHO":
         import trabalhos

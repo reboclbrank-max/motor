@@ -20,7 +20,7 @@ _PEDIDO_SHA = ContextVar('sha_do_pedido', default=None)
 
 
 @contextmanager
-def contexto_mensagem(numero, marca, pedido=None):
+def contexto_mensagem(numero, marca, pedido=None, autoria=False):
     if type(numero) is not int or numero <= 0 or not isinstance(marca, str) or not re.fullmatch(r'[ac][0-9]+', marca):
         raise ValueError('origem de mensagem inválida')
     if pedido is not None and not isinstance(pedido, str):
@@ -30,7 +30,7 @@ def contexto_mensagem(numero, marca, pedido=None):
     token = _ORIGEM.set({'repositorio': C.REPO, 'conversa': numero, 'marca': marca})
     try:
         import casa
-        with casa.contexto_pedido(pedido):
+        with casa.contexto_pedido(pedido, autoria):
             yield
     finally:
         _ORIGEM.reset(token)

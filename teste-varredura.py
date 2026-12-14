@@ -216,16 +216,21 @@ C.gh = lambda metodo, caminho, dados=None: (_pedidos.append((caminho, dados)) or
 try:
     _sentinela = __import__("sentinela")
     _sentinela.disparar_reprocessamento({"numero": 1, "comentario_id": 2}, {"reprocessados": {}})
-    import responder as _R
-    _R.cacar_cmd()
+    import responder as _R, casa as _casa
+    _R.cacar_cmd()                       # sem autoria conferida: NÃO pode disparar
+    _sem_autoria = list(_pedidos)
+    with _casa.contexto_pedido("caçar motores agora", autoria=True):
+        _R.cacar_cmd()                   # com autoria conferida: dispara
 finally:
     C.gh = _orig_gh2
+ok("sem autoria conferida o comando caçar não dispara nada",
+   len(_sem_autoria) == 1, _sem_autoria[:2])
 ok("o sentinela pede a rodada no repositório do código",
    _pedidos and C.REPO_ROBO in _pedidos[0][0], _pedidos[:1])
 ok("o pedido do sentinela não manda inputs que o workflow não declara",
    _pedidos and set(_pedidos[0][1].keys()) == {"ref"}, _pedidos[:1])
 ok("o comando caçar dispara no repositório do código",
-   len(_pedidos) > 1 and C.REPO_ROBO in _pedidos[1][0], _pedidos[1:2])
+   len(_pedidos) > 1 and C.REPO_ROBO in _pedidos[-1][0], _pedidos[-1:])
 
 print()
 if FALHAS:

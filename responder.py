@@ -79,6 +79,18 @@ def evento_de_texto(texto, numero, marca):
     return {"texto": texto, "numero": numero, "marca": marca}
 
 
+def _autoria_do_autor(usuario):
+    """Identidade conferida: login do dono e não é conta de robô.
+
+    Ausente, vazio ou ilegível => NÃO confiável (fecha por omissão). Antes, `do_evento` aceitava
+    qualquer comentário que não fosse de bot: a autoria só era checada uma camada acima, no
+    `varrer`, e a execução (`casa.disparar`) confiava no texto. Agora a conferência chega até aqui.
+    """
+    usuario = usuario if isinstance(usuario, dict) else {}
+    login = (usuario.get("login") or "").strip()
+    return bool(login) and login == C.DONO_GITHUB and usuario.get("type") != "Bot"
+
+
 def do_evento():
     evento = ler_evento()
     nome = os.environ.get("GITHUB_EVENT_NAME", "")
@@ -100,11 +112,13 @@ def do_evento():
         if login == "github-actions[bot]" or eh_resposta_emergencia(corpo, login):
             return None
         return {"texto": corpo or "(mensagem vazia)", "numero": num,
-                "marca": f"c{repro_comentario}", "origem": "reprocessamento"}
+                "marca": f"c{repro_comentario}", "origem": "reprocessamento",
+                "autoria_confiavel": _autoria_do_autor(dados.get("user"))}
 
     if nome == "issues" and evento.get("action") == "opened":
         return {"texto": (issue.get("body") or "").strip() or "(conversa iniciada sem texto)",
-                "numero": issue.get("number"), "marca": f"a{issue.get('number')}", "origem": "nova conversa"}
+                "numero": issue.get("number"), "marca": f"a{issue.get('number')}",
+                "origem": "nova conversa", "autoria_confiavel": _autoria_do_autor(issue.get("user"))}
     if nome == "issue_comment":
         autor = comentario.get("user") or {}
         if autor.get("type") == "Bot" or autor.get("login") == "github-actions[bot]":
@@ -113,7 +127,8 @@ def do_evento():
         if corpo_txt.startswith("[sync-local]") or eh_resposta_emergencia(corpo_txt, autor.get("login")):
             return None  # sync local ou recuperação marcada do navegador — já é resposta, não pergunta
         return {"texto": corpo_txt, "numero": issue.get("number"),
-                "marca": f"c{comentario.get('id')}", "origem": "comentário"}
+                "marca": f"c{comentario.get('id')}", "origem": "comentário",
+                "autoria_confiavel": _autoria_do_autor(autor)}
     return None
 
 
@@ -440,6 +455,10 @@ def pensar_bem_com_ferramentas(resposta, numero, motor_nome, pedido=""):
 
 def cacar_cmd():
     """Dispara a caça de motores AGORA — o GitHub sorteia um IP novo."""
+    import casa as _casa
+    if not _casa.autoria_confiavel():
+        return ("⛔ Caçada exige pedido de autoria confirmada do dono nesta mensagem. "
+                "Nada foi disparado.")
     try:
         # O workflow mora no repositório do CÓDIGO (público). Mirar no repositório das
         # conversas devolvia 404 e o comando "caçar" nunca caçava (medido em 31/10/2026).
@@ -932,7 +951,8 @@ def principal():
     if not dados or not dados.get("numero"):
         C.log("evento ignorado")
         return 0
-    with trabalhos.contexto_mensagem(dados["numero"], dados["marca"], dados["texto"]):
+    with trabalhos.contexto_mensagem(dados["numero"], dados["marca"], dados["texto"],
+                                     autoria=dados.get("autoria_confiavel") is True):
         return _principal_com_origem(dados)
 
 
@@ -1002,7 +1022,9 @@ def _principal_com_origem(dados):
         # autoriza (ou não) ação de publicação por esta mensagem do dono.
         try:
             import casa
-            casa.definir_pedido(texto)
+            casa.definir_pedido(texto, autoria=dados.get("autoria_confiavel") is True)
+            if not casa.autoria_confiavel():
+                C.log("autoria não confirmada: a mensagem vale como conversa, não como autorização")
             if os.environ.get("GITHUB_TOKEN"):
                 casa.atualizar()
         except Exception as e:

@@ -135,19 +135,19 @@ def gh_falso(metodo, caminho, corpo=None):
     disparos.append((metodo, caminho, corpo))
 
 
-casa.definir_pedido("como estão as metas?")
+casa.definir_pedido("como estão as metas?", autoria=True)
 ok("sem pedido explícito, publicar é bloqueado", "exige pedido explícito" in casa.disparar("publicar", gh_falso)
    and not disparos)
-casa.definir_pedido("não publica nada hoje")
+casa.definir_pedido("não publica nada hoje", autoria=True)
 ok("pedido negado também bloqueia", "exige pedido explícito" in casa.disparar("publicar", gh_falso))
-casa.definir_pedido("publica agora o post de hoje")
+casa.definir_pedido("publica agora o post de hoje", autoria=True)
 r = casa.disparar("publicar", gh_falso)
 ok("pedido explícito dispara o ciclo de publicação",
    "disparado" in r and disparos and "postagem-diaria.yml" in disparos[0][1], str(disparos[:1]))
 ok("dispara no repositório site, ref main", disparos[0][2] == {"ref": "main"}, str(disparos[0][2]))
 ok("ação desconhecida é recusada", "desconhecida" in casa.disparar("apagar repositorio", gh_falso)
    and len(disparos) == 1)
-casa.definir_pedido("diagnostica a casa")
+casa.definir_pedido("diagnostica a casa", autoria=True)
 r2 = casa.disparar("diagnosticar", gh_falso)
 ok("diagnóstico pode rodar sem pedido de publicação",
    "disparado" in r2 and "diagnostico-da-casa.yml" in disparos[-1][1], r2[:60])
@@ -157,9 +157,12 @@ def gh_quebrado(metodo, caminho, corpo=None):
     raise RuntimeError("HTTP 403: Resource not accessible by integration")
 
 
-casa.definir_pedido("publica")
+casa.definir_pedido("publica", autoria=True)
 ok("falha de permissão é contada, não escondida",
    "não consegui" in casa.disparar("publicar", gh_quebrado).lower())
+casa.definir_pedido("publica agora o post de hoje")          # sem autoria conferida
+ok("pedido sem autoria conferida não dispara nada",
+   "autoria" in casa.disparar("publicar", gh_falso) and len(disparos) == 2, str(len(disparos)))
 
 # 9. o código não guarda segredo e não inventa número
 fonte = open(os.path.join(RAIZ, "casa.py"), encoding="utf-8").read()
