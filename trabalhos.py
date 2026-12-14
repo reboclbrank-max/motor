@@ -37,6 +37,15 @@ def contexto_mensagem(numero, marca, pedido=None, autoria=False):
         _PEDIDO_SHA.reset(token_sha)
 
 
+def conversa_da_origem():
+    """Número da conversa atual (a mesma que `contexto_mensagem` abriu), ou None."""
+    origem = _ORIGEM.get()
+    if not isinstance(origem, dict):
+        return None
+    numero = origem.get("conversa")
+    return numero if type(numero) is int and numero > 0 else None
+
+
 def id_da_origem():
     origem = _ORIGEM.get()
     if origem is None:
