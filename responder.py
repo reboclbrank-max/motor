@@ -203,6 +203,11 @@ def responder(numero, texto, marca, extra="", editar=None, pendente=False):
                     break
     else:
         corpo += f"\n\n{MARCA_ABERTURA}{marca}-->"
+    # Credencial reconhecida não sai daqui — nem por citação, nem por eco, nem por engano do
+    # modelo. Não é bloqueio de conteúdo: só o VALOR com formato de credencial vira [omitido].
+    corpo, _segredos = C.omitir_segredo(corpo)
+    if _segredos:
+        C.log(f"publicação: {_segredos} credencial(is) substituída(s) por [omitido]")
     if _outbox_comentarios_ativo():
         # Não existe fallback para POST depois de um resultado incerto de edição.
         return _publicar_com_outbox(numero, corpo, marca, pendente, editar)
@@ -514,6 +519,14 @@ def local_cmd(pergunta):
                                               contexto=contexto)
             if avisos:
                 C.log("motor local (!local): " + "; ".join(sorted(set(avisos))))
+        if texto:
+            # Paridade com o caminho de último recurso: o `!local` também não executa nada e não
+            # pede credencial. A guarda só reescreve quando tem o que remover, para não achatar o
+            # formato da resposta à toa.
+            _seguro, _avisos_guarda = C.guardar_resposta_local(texto)
+            if _avisos_guarda:
+                C.log("motor local (!local): " + "; ".join(sorted(set(_avisos_guarda))))
+                texto = _seguro
         if not texto:
             return (f"O motor local não respondeu ({motivo})."
                     + (" Ele repetiu o contexto em vez de responder; nada foi publicado no lugar."

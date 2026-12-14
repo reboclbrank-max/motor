@@ -203,6 +203,18 @@ def sem_segredo(texto, limite=500):
     return SEGREDO.sub('[omitido]', str(texto))[:limite]
 
 
+def omitir_segredo(texto):
+    """Troca credencial por [omitido] SEM cortar o texto. Devolve (texto, quantos).
+
+    `sem_segredo` corta em 500 caracteres porque nasceu para mensagem de erro. Resposta publicada
+    não pode ser cortada — só a credencial sai. O que não casa o padrão de credencial fica
+    **exatamente** como estava: não é bloqueio de conteúdo, é troca de valor reconhecido.
+    """
+    original = str(texto or "")
+    limpo, quantos = SEGREDO.subn('[omitido]', original)
+    return limpo, quantos
+
+
 def gh(metodo, caminho, corpo=None):
     url = caminho if caminho.startswith("http") else API + caminho
     dados = json.dumps(corpo).encode("utf-8") if corpo is not None else None
