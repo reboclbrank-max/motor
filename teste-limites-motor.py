@@ -583,5 +583,110 @@ class Limites(unittest.TestCase):
         self.assertEqual(mundo.esperas, [], "não dormiu 15 s para depois não enviar nada")
 
 
+class OrcamentoEntreFios(unittest.TestCase):
+    """O limite é "por pergunta" — e uma pergunta pode ter mais de um fio.
+
+    `consultar_todos` chama motores em `ThreadPoolExecutor`; um fio criado assim **não herda**
+    `contextvars`. Antes de 15/12/2026 isso significava que o orçamento simplesmente não existia
+    nesse caminho: com limite 1 e 4 fios, 300 de 300 rodadas deixaram passar 4 requisições.
+    """
+
+    def _corrida(self, limite, fios):
+        import threading
+        pergunta = C.abrir_pergunta(limite_http=limite)
+        admitidas, recusadas, barreira = [], [], threading.Barrier(fios)
+
+        def tentar():
+            try:
+                barreira.wait(timeout=10)
+                C._reservar_http("teste")
+                admitidas.append(1)
+            except C.LimiteDePergunta:
+                recusadas.append(1)
+
+        fios_ = [threading.Thread(target=tentar) for _ in range(fios)]
+        try:
+            for f in fios_:
+                f.start()
+            for f in fios_:
+                f.join(timeout=10)
+        finally:
+            C.fechar_pergunta(pergunta)
+        return pergunta, admitidas, recusadas
+
+    def test_fio_novo_nao_escapa_do_orcamento_da_pergunta(self):
+        pergunta, admitidas, recusadas = self._corrida(limite=1, fios=4)
+        self.assertEqual(len(admitidas), 1, "um fio sem contexto não pode furar o limite")
+        self.assertEqual(len(recusadas), 3)
+        self.assertEqual(pergunta.http, 1)
+
+    def test_contador_e_atomico_e_nao_passa_do_limite(self):
+        for _ in range(20):                    # repetido: corrida que passa uma vez passa sempre
+            pergunta, admitidas, recusadas = self._corrida(limite=3, fios=8)
+            self.assertEqual(len(admitidas), 3, f"admitiu {len(admitidas)} com limite 3")
+            self.assertEqual(len(recusadas), 5)
+            self.assertEqual(pergunta.http, 3)
+
+    def test_sem_pergunta_aberta_o_fio_novo_nao_e_barrado(self):
+        """Fechada a pergunta, o fio novo volta ao comportamento de hoje: conta e segue."""
+        import threading
+        pergunta = C.abrir_pergunta(limite_http=1)
+        C.fechar_pergunta(pergunta)
+        erros = []
+
+        def tentar():
+            try:
+                for _ in range(3):
+                    C._reservar_http("teste")
+            except C.LimiteDePergunta as e:
+                erros.append(e)
+
+        fio = threading.Thread(target=tentar)
+        fio.start()
+        fio.join(timeout=10)
+        self.assertEqual(erros, [], "sem pergunta aberta, nada é barrado")
+
+
+class MensagemAoDono(unittest.TestCase):
+    """O que o dono LÊ quando o chat não consegue responder. Claro sobre o motivo — e sem vender
+    o limite como garantia de custo zero."""
+
+    def _erro_de_limite(self):
+        pergunta = C.abrir_pergunta(limite_http=1)
+        try:
+            C._reservar_http("primeira")
+            C._reservar_http("segunda")
+        except C.LimiteDePergunta as e:
+            return str(e)
+        finally:
+            C.fechar_pergunta(pergunta)
+        self.fail("o limite não barrou a segunda requisição")
+
+    def test_mensagem_diz_o_motivo_certo_e_nao_disfarca_de_queda(self):
+        mensagem = C.mensagem_de_falha(self._erro_de_limite())
+        self.assertIn("limite operacional de tentativas ou tempo", mensagem)
+        self.assertIn("Nada foi inventado", mensagem)
+        for disfarce in ("fora do ar", "janelas", "provedores cairam", "tente de novo"):
+            self.assertNotIn(disfarce, mensagem.lower())
+        # o `rotulo` que a mensagem carrega é técnico ("gemini", "openai", "llm7") e o id é
+        # sorteado — o TEXTO da pergunta não passa por aqui em momento nenhum
+        for tecnico in ("gemini", "openai", "llm7", "quillbot"):
+            self.assertNotIn(f"próxima seria {tecnico}", mensagem + " ")
+        self.assertEqual(mensagem.count("Não respondi"), 1)
+
+    def test_mensagem_nao_promete_custo_zero(self):
+        mensagem = C.mensagem_de_falha(self._erro_de_limite()).lower()
+        for promessa in ("custo zero", "sem gasto", "grátis", "gratuito", "não gasta nada",
+                         "zero reais", "sem custo"):
+            self.assertNotIn(promessa, mensagem)
+        # e diz o que o limite NÃO é
+        self.assertIn("não é orçamento", mensagem)
+
+    def test_mensagem_de_configuracao_invalida_nao_vira_sem_limite(self):
+        mensagem = C.mensagem_de_falha(C.MARCA_CONFIG + " MOTOR_MAX_TOKENS=-1 é negativo")
+        self.assertIn("configuração dos limites está inválida", mensagem)
+        self.assertIn("Não segui sem limite", mensagem)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

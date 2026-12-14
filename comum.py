@@ -20,6 +20,7 @@ import os
 import random
 import re
 import socket
+import threading
 import time
 import unicodedata
 import uuid
@@ -228,10 +229,20 @@ class Pergunta:
         return f"<Pergunta {self.id} http={self.http} chamar_llm={self.chamar_llm}>"
 
 
+# A pergunta corrente também vive fora do `contextvars`: um fio criado por
+# `ThreadPoolExecutor` (o caminho de consulta em paralelo) **não herda** contexto — e ali o
+# orçamento simplesmente não existia. Medido em 15/12/2026: com limite 1 e 4 fios, 300 de 300
+# rodadas deixaram passar 4 requisições. `_CORRENTE` devolve a pergunta ao fio novo e
+# `_TRAVA_PERGUNTA` torna o "checa e conta" atômico.
+_CORRENTE = {"pergunta": None}
+_TRAVA_PERGUNTA = threading.Lock()
+
+
 def abrir_pergunta(limite_http=None):
     """Abre uma pergunta (id transitório) e a deixa corrente neste contexto."""
     p = Pergunta(limite_http)
     _CTX_PERGUNTA.set(p)
+    _CORRENTE["pergunta"] = p
     _CONTA["perguntas"] += 1
     return p
 
@@ -240,6 +251,8 @@ def fechar_pergunta(pergunta=None):
     """Fecha a pergunta corrente e devolve o objeto (só para contagem; nada é gravado)."""
     p = pergunta if isinstance(pergunta, Pergunta) else _CTX_PERGUNTA.get()
     _CTX_PERGUNTA.set(None)
+    if p is not None and _CORRENTE.get("pergunta") is p:
+        _CORRENTE["pergunta"] = None      # fechada: fio novo volta a ficar sem orçamento
     return p
 
 
@@ -269,6 +282,11 @@ def _reservar_http(rotulo=""):
     """
     p = _CTX_PERGUNTA.get()
     if p is None:
+        # Fio sem contexto (ThreadPoolExecutor) NÃO herda `contextvars`. Sem este fallback o
+        # orçamento da pergunta era simplesmente ignorado nesse caminho — não é teórico: é o
+        # caminho de consulta em paralelo. Se não há pergunta aberta em lugar nenhum, nada muda.
+        p = _CORRENTE.get("pergunta")
+    if p is None:
         contar_http()
         return
     limite = p.limite_http
@@ -278,12 +296,18 @@ def _reservar_http(rotulo=""):
         except LimiteInvalido:
             limite = 0                      # config inválida é recusada antes, em `chamar_llm`
         p.limite_http = limite
-    if limite and p.http >= limite:
-        raise LimiteDePergunta(
-            f"pergunta {p.id}: {p.http}/{limite} requisição(ões) HTTP já enviadas nesta pergunta"
-            + (f" (próxima seria {rotulo})" if rotulo else ""))
-    p.http += 1
-    contar_http(1)
+    with _TRAVA_PERGUNTA:                   # "checa e conta" tem que ser um passo só
+        if limite and p.http >= limite:
+            # A exceção já nasce com a marca: quem a transforma em mensagem para o dono
+            # (`mensagem_de_falha`) precisa saber que foi LIMITE — sem a marca, o texto caía no
+            # "nenhum motor agora / o IP do runner alterna", culpando o provedor por uma decisão
+            # nossa. Medido em 15/12/2026.
+            raise LimiteDePergunta(
+                f"{MARCA_LIMITE} pergunta {p.id}: {p.http}/{limite} requisição(ões) HTTP já "
+                f"enviadas nesta pergunta"
+                + (f" (próxima seria {rotulo})" if rotulo else ""))
+        p.http += 1
+        contar_http(1)
 
 
 # CONTADORES DE DIAGNÓSTICO — só contam, não limitam nada. Servem para responder "quantas
@@ -313,6 +337,9 @@ def conta_de_chamadas():
 
 def _erro_de_limite(motivo, remotas):
     """Texto do erro de limite — com os contadores da execução, que são diagnóstico, não limite."""
+    motivo = str(motivo)
+    if motivo.startswith(MARCA_LIMITE):       # a exceção já vem marcada: não marcar duas vezes
+        motivo = motivo[len(MARCA_LIMITE):].strip()
     c = conta_de_chamadas()
     p = _CTX_PERGUNTA.get()
     da_pergunta = (f"; pergunta {p.id}: {p.http} requisição(ões) HTTP e {p.chamar_llm} chamar_llm"
