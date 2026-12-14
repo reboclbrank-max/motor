@@ -68,6 +68,12 @@ class GitHubFalso:
         self.issues = [dict(i) for i in issues]
         self.runs = [dict(r) for r in runs]
         self.banco = banco if banco is not None else Banco(estado)
+        # Fixtures deste arquivo descrevem o estado ANTERIOR à ampliação de issue nova
+        # (14/12/2026). Marcar `ultimo_issue_id: 0` deixa explícito que estes cenários cobram só o
+        # caminho de COMENTÁRIO; a migração (campo ausente → semeia, nunca alerta) é cobrada em
+        # `teste-aviso-issue-nova.py`.
+        if isinstance(self.banco.estado, dict) and "ultimo_issue_id" not in self.banco.estado:
+            self.banco.estado["ultimo_issue_id"] = 0
         self.repo_visivel = repo_visivel
         self.pasta_visivel = pasta_visivel
         self.ref = ref

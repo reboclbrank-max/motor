@@ -180,6 +180,70 @@ def decidir(comentarios, estado, chat_ocupado=False, agora=None, abertas=None,
     return "avisar", "mensagem_nova", novos
 
 
+MARCA_ENSAIO_ISOLADO = "<!--ensaio-retomada:isolado-->"
+
+
+def elegivel_issue(issue, desde_id=0, agora=None, janela_horas=None, respondida="nao"):
+    """Issue NOVA que merece acordar o chat.
+
+    Regras, todas fechadas:
+      * aberta (campo `state`, quando vem) e não é pull request;
+      * `id` acima da marca d'água **de issue** (espaço próprio, separado do de comentário);
+      * autor é o dono (`_do_dono`) — terceiro e bot ficam de fora, mesmo escrevendo igual;
+      * corpo não vazio, não é fala da casa (`da_casa`) e não é o ensaio isolado;
+      * não respondida: `respondida="sim"` exclui; `"nao_sei"` também exclui (não repetir às cegas).
+    A janela inicial existe só para o primeiro run, igual aos comentários.
+    """
+    item = issue or {}
+    if not isinstance(item, dict) or item.get("pull_request"):
+        return False
+    try:
+        ident = int(item.get("id") or 0)
+    except (TypeError, ValueError):
+        return False
+    if ident <= int(desde_id or 0):
+        return False
+    if str(item.get("state") or "open").lower() != "open":
+        return False
+    if not _do_dono(item.get("user")):
+        return False
+    corpo = str(item.get("body") or "")
+    if not corpo.strip() or corpo.startswith(MARCA_ENSAIO_ISOLADO):
+        return False
+    if da_casa(corpo):
+        return False
+    if respondida != "nao":
+        return False
+    if not janela_horas:
+        return True
+    instante = _instante(item.get("created_at"))
+    if instante is None:
+        return False
+    return ((agora or _agora()) - instante).total_seconds() <= janela_horas * 3600
+
+
+def decidir_issues(issues, estado, chat_ocupado=False, agora=None, respondidas=None,
+                   janela_horas=None):
+    """Devolve (acao, motivo, novos) para issues novas — no mesmo formato de `decidir`.
+
+    TRAVA DE ATIVAÇÃO: enquanto `ultimo_issue_id` for `None` (estado de antes desta ampliação),
+    esta função **não avisa nada** — quem fixa o ponto de partida é `verificar()`, semeando com o
+    maior id já existente. É o que impede a estreia de disparar um run em cima do acervo antigo.
+    """
+    if chat_ocupado:
+        return "nada", "chat_ja_na_fila", []
+    if estado.get("ultimo_issue_id") is None:
+        return "nada", "marca_de_issue_ainda_nao_fixada", []
+    desde = int(estado.get("ultimo_issue_id") or 0)
+    novos = [i for i in (issues or [])
+             if elegivel_issue(i, desde, agora, janela_horas,
+                               (respondidas or {}).get(int(i.get("number") or 0), "nao"))]
+    if not novos:
+        return "nada", "nenhuma_issue_nova", []
+    novos.sort(key=lambda i: int(i.get("id") or 0))
+    return "avisar", "issue_nova", novos
+
+
 # ------------------------------------------------------------------ estado (marca d'água)
 
 def _resumo(erro, limite=80):
@@ -224,7 +288,10 @@ def ler_estado(gh=None):
     traz o arquivo. Qualquer outra coisa é "não sei" — e "não sei" nunca vira marca zero.
     """
     gh = gh or C.gh
-    vazio = {"ultimo_id": 0, "quando": "", "pendente": None, "verificado": ""}
+    # `ultimo_issue_id` é SEPARADO de `ultimo_id` de propósito: id de issue e id de comentário são
+    # sequências independentes. `None` = nunca semeado (estado antigo, anterior a esta ampliação).
+    vazio = {"ultimo_id": 0, "ultimo_issue_id": None, "quando": "", "pendente": None,
+             "verificado": ""}
     nome = ARQ_ESTADO.rsplit("/", 1)[-1]
     ok, ref, listados = acesso_ao_repositorio(gh)
     if not ok:
@@ -248,7 +315,13 @@ def ler_estado(gh=None):
     if not isinstance(dados, dict):
         return None, "sem_acesso:estado_corrompido", info.get("sha")
     pendente = dados.get("pendente")
+    bruto_issue = dados.get("ultimo_issue_id", None)
+    try:
+        ultimo_issue = None if bruto_issue is None else int(bruto_issue)
+    except (TypeError, ValueError):
+        ultimo_issue = None
     return ({"ultimo_id": int(dados.get("ultimo_id") or 0),
+             "ultimo_issue_id": ultimo_issue,
              "quando": str(dados.get("quando") or ""),
              "pendente": pendente if isinstance(pendente, dict) else None,
              "verificado": str(dados.get("verificado") or "")}, "ok", info.get("sha"))
@@ -301,27 +374,60 @@ def ler_comentarios(gh=None, desde=None):
     return juntos, truncado
 
 
+def conversas_abertas_detalhadas(gh=None):
+    """Conversas abertas COM o conteúdo — a MESMA chamada que `conversas_abertas()` já fazia.
+
+    Devolve (lista, completo). `completo=False` significa leitura truncada no teto de páginas.
+    Ampliação de 14/12/2026: para reconhecer issue NOVA é preciso `id`, `created_at`, autor e
+    corpo — dados que a lista de conversas abertas já traz. Assim a detecção de issue nova **não
+    acrescenta nenhuma chamada de API** ao caminho que já existia; quem lê o espaço de ids de
+    issue é esta mesma listagem (o id de issue não se mistura com o de comentário).
+    """
+    gh = gh or C.gh
+    itens = []
+    try:
+        for pagina in range(1, MAX_CONVERSAS + 1):
+            dados = gh("GET", f"/repos/{C.REPO}/issues?state=open&sort=updated&direction=desc"
+                              f"&per_page=100&page={pagina}")
+            if not isinstance(dados, list):
+                return [], False
+            itens.extend(i for i in dados
+                         if isinstance(i, dict) and i.get("number") and not i.get("pull_request"))
+            if len(dados) < 100:
+                return itens, True
+        return itens, False   # lista truncada: escopo não confirmado
+    except Exception:  # noqa: BLE001
+        return [], False
+
+
 def conversas_abertas(gh=None):
     """Números das conversas abertas — o mesmo universo que `varrer.pendentes()` percorre.
 
     Se a leitura falhar, devolve None: aí o filtro de conversa não é aplicado (avisar a mais é
     mais seguro do que silenciar) e o log conta que o escopo não foi confirmado.
     """
-    gh = gh or C.gh
-    numeros = set()
-    try:
-        for pagina in range(1, MAX_CONVERSAS + 1):
-            dados = gh("GET", f"/repos/{C.REPO}/issues?state=open&sort=updated&direction=desc"
-                              f"&per_page=100&page={pagina}")
-            if not isinstance(dados, list):
-                return None
-            numeros.update(int(i["number"]) for i in dados
-                           if isinstance(i, dict) and i.get("number") and not i.get("pull_request"))
-            if len(dados) < 100:
-                return numeros
-        return None   # lista truncada: escopo não confirmado (não filtrar por ela)
-    except Exception:  # noqa: BLE001
+    itens, completo = conversas_abertas_detalhadas(gh)
+    if not completo:
         return None
+    return {int(i["number"]) for i in itens}
+
+
+def ja_respondida(gh, numero):
+    """A conversa `numero` já tem resposta final do chat? ("sim" | "nao" | "nao_sei")
+
+    Lida só para CANDIDATA a issue nova (em geral zero ou uma por tique), então não pesa. A marca é
+    a mesma que o chat deixa na resposta (`<!--resp:a{numero}-->`). Leitura que falha devolve
+    "nao_sei" e o aviso **não** dispara por ela: repetir um aviso custa run; esperar um tique custa
+    nada, porque a varredura do chat segue valendo para toda conversa.
+    """
+    try:
+        dados = gh("GET", f"/repos/{C.REPO}/issues/{int(numero)}/comments?per_page=100")
+    except Exception:  # noqa: BLE001
+        return "nao_sei"
+    if not isinstance(dados, list):
+        return "nao_sei"
+    marca = f"<!--resp:a{int(numero)}-->"
+    return "sim" if any(marca in str(c.get("body") or "") for c in dados) else "nao"
 
 
 def chat_ocupado(gh=None):
@@ -403,10 +509,10 @@ def verificar(gh=None, seco=True, agora=None, janela_inicial_horas=None):
         if veredito == "confirmado":
             # A reserva NÃO avança `ultimo_id` (ver comentário em `reserva`): quem avança é este
             # fechamento, com o alvo que estava reservado.
-            novo = {"ultimo_id": int((estado["pendente"] or {}).get("alvo")
-                                     or estado.get("ultimo_id") or 0),
-                    "quando": str((estado["pendente"] or {}).get("desde")
-                                  or estado.get("quando")),
+            _pend = estado["pendente"] or {}
+            novo = {"ultimo_id": int(_pend.get("alvo") or estado.get("ultimo_id") or 0),
+                    "ultimo_issue_id": _pend.get("alvo_issue", estado.get("ultimo_issue_id")),
+                    "quando": str(_pend.get("desde") or estado.get("quando")),
                     "pendente": None, "verificado": _iso(agora)}
             if seco:
                 saida.update(estado="confirmaria", motivo="reserva_confirmada")
@@ -444,7 +550,8 @@ def verificar(gh=None, seco=True, agora=None, janela_inicial_horas=None):
         return saida
     saida["truncado"] = truncado
 
-    abertas = conversas_abertas(gh)
+    itens_abertas, completo = conversas_abertas_detalhadas(gh)
+    abertas = {int(i["number"]) for i in itens_abertas} if completo else None
     saida["escopo"] = "confirmado" if abertas is not None else "nao_confirmado"
 
     try:
@@ -458,10 +565,41 @@ def verificar(gh=None, seco=True, agora=None, janela_inicial_horas=None):
                                   janela if primeira_vez else None)
     saida["motivo"] = motivo
 
-    if acao != "avisar":
+    # --- ISSUE NOVA (ampliação de 14/12/2026) ------------------------------------------------
+    # Espaço de ids separado do de comentário. `None` = estado de antes desta ampliação: não se
+    # alerta nada; o ponto de partida é fixado abaixo (semente), fora do caminho de disparo.
+    marca_issue = estado.get("ultimo_issue_id")
+    ids_issue = [int(i.get("id") or 0) for i in itens_abertas]
+    semente_issue = max(ids_issue) if ids_issue else 0
+    respondidas = {}
+    if marca_issue is not None and not ocupado:
+        # Só para CANDIDATAS (id acima da marca, autor dono, corpo com algo escrito): em geral
+        # zero ou uma por tique. "Já respondida" evita acordar o chat para o que ele já respondeu.
+        for cand in itens_abertas:
+            if int(cand.get("id") or 0) <= int(marca_issue) or not _do_dono(cand.get("user")):
+                continue
+            corpo_cand = str(cand.get("body") or "")
+            if not corpo_cand.strip() or da_casa(corpo_cand):
+                continue
+            respondidas[int(cand.get("number") or 0)] = ja_respondida(gh, cand.get("number"))
+    acao_i, motivo_i, novos_i = decidir_issues(itens_abertas, estado, ocupado, agora, respondidas,
+                                               janela if primeira_vez else None)
+    saida["avisados_issues"] = len(novos_i)
+    # `avisados` conta só comentários (contrato antigo); `avisados_total` conta os dois. Sem isso,
+    # um tique que acordou o chat por ISSUE sai com `avisados: 0` e quem lê a máquina entende
+    # "nada avisado" — foi o que a sonda de 15/12 mostrou no cenário de concorrência.
+    saida["avisados_total"] = len(novos_i)
+    if acao_i == "avisar":
+        saida["motivo"] = motivo_i
+
+    if acao != "avisar" and acao_i != "avisar":
         # Primeiro run sem nada recente: semeia a marca com o teto já lido, para não acordar o
         # chat pelo acervo antigo depois. Não avisa ninguém; só fixa o ponto de partida.
-        if primeira_vez and motivo == "nenhuma_mensagem_nova" and comentarios:
+        # A marca de ISSUE segue a mesma regra: enquanto não existir, nenhuma issue acorda o chat
+        # — e é aqui que ela nasce, com o maior id já aberto (acervo antigo fica de fora).
+        precisa_semear_issue = marca_issue is None
+        if (primeira_vez and motivo == "nenhuma_mensagem_nova" and comentarios) \
+                or precisa_semear_issue:
             # A janela inicial de 24 h deixa mensagens mais antigas de fora do AVISO. Elas não se
             # perdem (a fila do chat é independente e não tem janela), mas o número tem que sair
             # no log: silêncio aqui viraria "nada pendente" quando há.
@@ -475,8 +613,11 @@ def verificar(gh=None, seco=True, agora=None, janela_inicial_horas=None):
                 saida.update(estado="semearia", motivo="ponto_de_partida_seria_fixado")
                 relatar(saida)
                 return saida
-            teto = max(int(c.get("id") or 0) for c in comentarios)
-            semente = {"ultimo_id": teto, "quando": _iso(agora), "pendente": None,
+            teto = max(int(c.get("id") or 0) for c in comentarios) if comentarios \
+                else int(estado.get("ultimo_id") or 0)
+            semente = {"ultimo_id": teto,
+                       "ultimo_issue_id": semente_issue if precisa_semear_issue else marca_issue,
+                       "quando": _iso(agora), "pendente": None,
                        "verificado": _iso(agora)}
             try:
                 if gravar_cas(gh, semente, sha) == "gravado":
@@ -489,11 +630,15 @@ def verificar(gh=None, seco=True, agora=None, janela_inicial_horas=None):
         return saida
 
     if seco:
-        saida.update(estado="avisaria", avisados=len(novos))
+        saida.update(estado="avisaria", avisados=len(novos),
+                     avisados_total=len(novos) + saida.get("avisados_issues", 0))
         relatar(saida)
         return saida
 
-    alvo = max(int(c.get("id") or 0) for c in novos)
+    alvo = max(int(c.get("id") or 0) for c in novos) if novos \
+        else int(estado.get("ultimo_id") or 0)
+    alvo_issue = max(int(i.get("id") or 0) for i in novos_i) if novos_i \
+        else (marca_issue if marca_issue is not None else semente_issue)
     if truncado:
         # A leitura parou no teto: pode haver mensagem entre `estado.ultimo_id` e `alvo` que não
         # foi vista. Não se perde (o chat continua com a fila dele), mas fica escrito.
@@ -503,8 +648,9 @@ def verificar(gh=None, seco=True, agora=None, janela_inicial_horas=None):
     # dispatch e a gravação final, a mensagem continua elegível — e só a reconciliação decide se
     # ela já foi avisada. Avançar a marca aqui é o que produziria perda em silêncio.
     reserva = {"ultimo_id": int(estado.get("ultimo_id") or 0),
+               "ultimo_issue_id": marca_issue if marca_issue is not None else semente_issue,
                "quando": str(estado.get("quando") or ""),
-               "pendente": {"desde": _iso(agora), "alvo": alvo},
+               "pendente": {"desde": _iso(agora), "alvo": alvo, "alvo_issue": alvo_issue},
                "verificado": estado.get("verificado") or ""}
     try:
         if gravar_cas(gh, reserva, sha) == "conflito":
@@ -521,6 +667,7 @@ def verificar(gh=None, seco=True, agora=None, janela_inicial_horas=None):
         # Marca d'água NÃO pode ficar avançada: volta o estado anterior. Nada se afirma sobre
         # resposta, e o próximo tique tenta de novo.
         anterior = {"ultimo_id": int(estado.get("ultimo_id") or 0),
+                    "ultimo_issue_id": estado.get("ultimo_issue_id"),
                     "quando": str(estado.get("quando") or ""), "pendente": None,
                     "verificado": estado.get("verificado") or ""}
         # a reserva não moveu a marca, então "desfazer" é só limpar o `pendente`
@@ -537,17 +684,19 @@ def verificar(gh=None, seco=True, agora=None, janela_inicial_horas=None):
         relatar(saida)
         return saida
 
-    final = {"ultimo_id": alvo, "quando": _iso(agora), "pendente": None,
-             "verificado": _iso(agora)}
+    final = {"ultimo_id": alvo, "ultimo_issue_id": alvo_issue,
+             "quando": _iso(agora), "pendente": None, "verificado": _iso(agora)}
     try:
         if gravar_cas(gh, final, _sha_atual(gh)) == "conflito":
             raise RuntimeError("conflito_na_gravacao_final")
     except Exception as e:  # noqa: BLE001 — aviso saiu; só o registro não fechou
         saida.update(estado="aviso_enviado_estado_pendente", motivo=type(e).__name__,
-                     avisados=len(novos))
+                     avisados=len(novos),
+                     avisados_total=len(novos) + len(novos_i))
         relatar(saida)
         return saida
-    saida.update(estado="aviso_enviado", avisados=len(novos))
+    saida.update(estado="aviso_enviado", avisados=len(novos),
+                 avisados_total=len(novos) + len(novos_i))
     relatar(saida)
     return saida
 
@@ -569,7 +718,9 @@ def relatar(r):
     if r.get("escopo") == "nao_confirmado":
         extra += " · escopo de conversas abertas não confirmado (avisei por comentário)"
     if estado == "aviso_enviado":
-        C.log(f"aviso pedido: {r['avisados']} mensagem(ns) nova(s) → run do chat solicitado "
+        C.log(f"aviso pedido: {r['avisados']} mensagem(ns) nova(s)"
+              + (f" + {r['avisados_issues']} issue(s) nova(s)" if r.get("avisados_issues") else "")
+              + f" → run do chat solicitado "
               f"(evento mensagem, destino {r['destino']}). PEDIDO ACEITO PELA API NÃO É MENSAGEM "
               f"RESPONDIDA: o run ainda vai começar, e o que ele fizer não é observado aqui.{extra}")
     elif estado == "aviso_confirmado":
@@ -593,7 +744,9 @@ def relatar(r):
     elif estado == "sem_reserva":
         C.log(f"não gravei a reserva ({r['motivo']}): não disparei, para não disparar sem trava.")
     elif estado == "avisaria":
-        C.log(f"simulação: {r['avisados']} mensagem(ns) nova(s) — usaria --enviar para pedir o run{extra}")
+        C.log(f"simulação: {r['avisados']} mensagem(ns) nova(s)"
+              + (f" + {r['avisados_issues']} issue(s) nova(s)" if r.get("avisados_issues") else "")
+              + f" — usaria --enviar para pedir o run{extra}")
     elif estado == "semearia":
         C.log(f"simulação: fixaria o ponto de partida na marca d'água — nada foi gravado. "
               f"A janela inicial de 24 h deixaria {r.get('fora_da_janela', 0)} mensagem(ns) do "
@@ -601,7 +754,7 @@ def relatar(r):
     elif estado == "confirmaria":
         C.log("simulação: a reserva pendente seria confirmada — nada foi gravado.")
     elif estado == "semente":
-        C.log(f"primeiro run sem mensagem recente: ponto de partida fixado na marca d'água "
+        C.log(f"ponto de partida fixado (comentário e issue): nada foi avisado; "
               f"(acervo antigo não acorda o chat). A janela inicial de 24 h deixou "
               f"{r.get('fora_da_janela', 0)} mensagem(ns) do dono de fora DESTE aviso — elas "
               f"continuam pendentes para o cron do chat, que não tem janela.")
