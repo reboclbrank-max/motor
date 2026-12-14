@@ -53,13 +53,17 @@ def feedback_negativo_agregado(limite=5):
 
 def autocriticar():
     diario = C.ler_remoto(C.ARQ_DIARIO, "")
-    ultimas = [l for l in diario.splitlines() if l.strip().startswith("-")][-25:]
+    # SÓ AGREGADO: as linhas do diário são "dono: <fala> → eu: <resposta>" de conversas variadas.
+    # Mandá-las ao motor misturava conversas dentro do prompt (e mandava conteúdo privado a um
+    # serviço de fora). Aqui fica a contagem: quantas interações, com quais motores, em que período.
+    resumo = C.resumo_do_diario(diario, 25)
     ruins = feedback_negativo_agregado()
-    if not ultimas and not ruins:
+    if not resumo and not ruins:
         return "Sem material para autocrítica hoje (diário vazio e nenhum feedback negativo)."
     prompt = (
         "Você é a Assistente Rebocl, fazendo sua AUTOCRÍTICA noturna.\n\n"
-        "Seu diário de hoje (últimos acontecimentos):\n" + "\n".join(ultimas)[:2500]
+        "O que aconteceu hoje, em contagem (sem falas de conversa nenhuma):\n"
+        + (resumo or "(sem registro)")
         + "\n\nMotores e tipos de pergunta que o dono marcou como resposta ruim "
           "(contagem; sem texto de conversa):\n"
         + ("\n".join("- " + r for r in ruins) if ruins else "(nenhuma)")

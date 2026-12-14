@@ -5312,21 +5312,26 @@ def rotulo_motor_padrao():
 # ================================================================ personalidade
 
 def _montar_system_base(numero=None):
-    manual = ler("MEMORIA/manual.md")
-    estado = ler("MEMORIA/estado.md")
-    longa = ler_remoto(ARQ_LONGA, "")
-    licoes = ler_remoto(ARQ_LICOES, "")
+    # FONTES, uma a uma, com procedência. `_ler_memoria` lê o checkout local quando existe e cai
+    # para o repositório de memória (API) quando não existe — no runner o disco não tem MEMORIA/,
+    # então antes tudo isso vinha vazio e o prompt dizia que a casa não tinha manual nem estado.
+    manual = _ler_memoria("MEMORIA/manual.md", "")
+    estado = _ler_memoria("MEMORIA/estado.md", "")
+    longa = _ler_memoria(ARQ_LONGA, "")
+    licoes = _ler_memoria(ARQ_LICOES, "")
     diario = ler_remoto(ARQ_DIARIO, "")
-    trechos_diario = "\n".join([l for l in diario.splitlines() if l.strip()][-15:])
+    # do diário entra SÓ o agregado: as falas cruas são de conversas variadas e não vão para o
+    # prompt do modelo (misturavam assunto de uma conversa na resposta de outra).
+    resumo_diario = resumo_do_diario(diario, 15)
     banco_txt = banco_resumo()
     panorama_txt = "\n".join([l for l in ler_remoto(ARQ_RESUMO, "").splitlines() if l.strip()][-10:])
     registro_conversa = ""
     if numero:
-        log_conv = ler(f"MEMORIA/conversas/issue-{numero}.md", "")
+        log_conv = _ler_memoria(f"MEMORIA/conversas/issue-{numero}.md", "")
         if log_conv:
             linhas = [l for l in log_conv.splitlines() if l.strip().startswith("-")]
             registro_conversa = "\n".join(linhas[-25:])
-    imperio = ler("MEMORIA/ESTADO-GERAL.md", "")[:1500]
+    imperio = _ler_memoria("MEMORIA/ESTADO-GERAL.md", "")[:1500]
     # Última medição real (gravada por casa.py). Leitura local e barata: o cérebro
     # sempre vê os números do dia, mesmo quando o motor resolver responder direto.
     try:
@@ -5428,20 +5433,20 @@ Quando o dono disser "me avise quando…", "quero ser avisado se…", "me lembra
 5. Você tem um **banco de dados próprio** (atualizado sozinho de hora em hora): clima, cotações, sites, números e buscas guardadas. Antes de dizer que não sabe algo atual, procure com [[BANCO: ...]].
 
 ## Memória (o sistema monta; você não precisa copiar)
-### Manual da empresa
-{manual}
+### Manual da empresa — fonte: MEMORIA/manual.md (repositório de memória)
+{manual or "(manual indisponível nesta execução — não invente regra da casa; diga que não conseguiu ler)"}
 
-### Estado dos projetos
-{estado}
+### Estado dos projetos — fonte: MEMORIA/estado.md (repositório de memória)
+{estado or "(estado indisponível nesta execução — não invente o estado; diga que não conseguiu ler)"}
 
-### Fatos e preferências (memória longa)
+### Fatos e preferências (memória longa) — fonte: MEMORIA/memoria-longa.md (autorizada pelo dono)
 {longa or "(vazio)"}
 
-### Lições que o dono ensinou (obediência obrigatória em toda resposta)
+### Lições que o dono ensinou (obediência obrigatória em toda resposta) — fonte: MEMORIA/licoes.md
 {licoes or "(nenhuma ainda)"}
 
-### Últimos acontecimentos (diário)
-{trechos_diario or "(vazio)"}
+### Últimos acontecimentos — só contagem do diário (falas de outras conversas NÃO entram aqui)
+{resumo_diario or "(sem registro recente)"}
 
 ### Banco de dados (atualizado de hora em hora)
 {banco_txt}
@@ -5449,8 +5454,8 @@ Quando o dono disser "me avise quando…", "quero ser avisado se…", "me lembra
 ### Panorama da memória (resumo semanal)
 {panorama_txt or "(ainda não gerado)"}
 
-### Esta conversa até agora (registro próprio)
-{registro_conversa or "(vazio)"}
+### Esta conversa até agora — fonte: MEMORIA/conversas/issue-{numero or "?"}.md (só esta conversa)
+{registro_conversa or "(sem registro próprio desta conversa nesta execução)"}
 """
 
 
@@ -5636,6 +5641,34 @@ def registrar_diario(entrada):
                             titulo="# Diário do assistente\n\n> Uma linha por interação (automático).")
     except Exception as e:
         log(f"diário: falha ao registrar ({e})")
+
+
+def resumo_do_diario(texto=None, quantas=15):
+    """Contagem do diário — quantas interações, com quais motores e em que período.
+
+    O diário guarda a fala do dono e a resposta de TODA conversa (`dono: ... → eu: ... (motor)`).
+    Mandar essas linhas cruas para o prompt do modelo mistura conversas: uma mensagem na conversa
+    #7 levava junto o assunto da #42. Aqui sai só o agregado — nada de pergunta, resposta, número de
+    conversa ou texto. O diário continua guardado inteiro (nada é apagado ou resumido no arquivo).
+    """
+    if texto is None:
+        texto = ler_remoto(ARQ_DIARIO, "")
+    linhas = [l.strip() for l in (texto or "").splitlines() if l.strip().startswith("-")]
+    linhas = linhas[-quantas:]
+    if not linhas:
+        return ""
+    motores = {}
+    for linha in linhas:
+        achado = re.search(r"\(([^()]{2,40})\)\s*$", linha)
+        nome = achado.group(1).strip() if achado else "não registrado"
+        motores[nome] = motores.get(nome, 0) + 1
+    ordenados = sorted(motores.items(), key=lambda item: (-item[1], item[0]))
+    partes = [f"interações registradas (as {len(linhas)} mais recentes): {len(linhas)}",
+              "motores usados: " + ", ".join(f"{nome} ({n})" for nome, n in ordenados[:8])]
+    datas = re.findall(r"\b(\d{2}/\d{2})\s+\d{2}:\d{2}", " ".join(linhas))
+    if datas:
+        partes.append(f"período: {datas[0]} a {datas[-1]}")
+    return "\n".join(f"- {p}" for p in partes)
 
 
 # ================================================================ piloto automático (v3.10)
