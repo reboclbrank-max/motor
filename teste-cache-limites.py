@@ -182,17 +182,22 @@ class ReservaEntreConversas(Base):
         self.assertIn("C.procedencia_da_reserva(texto, numero)", fonte)
 
     def test_autocritica_nao_manda_o_cache_para_o_modelo(self):
-        """`autocritica.py` lê o cache, mas procura a chave 'pergunta' — as entradas usam 'p'.
+        """`autocritica.py` não lê mais o cache: o feedback negativo saiu do PLACAR (agregado).
 
-        Então nenhum texto do cache chega ao modelo. Se alguém "consertar" isso sem pensar, este
-        teste avisa: resposta em cache de outra conversa viraria prompt.
+        (Antes ele lia o cache procurando `pergunta`/`ruim`, duas chaves que nunca existiram — ver
+        `teste-autocritica-contexto.py`. Aqui fica a garantia de que nenhum texto de conversa
+        entra no prompt da autocrítica.)
         """
         import autocritica as A
         marcador_pergunta = "MARCADOR-PERGUNTA-PRIVADA"
         marcador_resposta = "MARCADOR-RESPOSTA-PRIVADA"
-        entradas = [{"p": marcador_pergunta, "r": marcador_resposta, "em": _em(0), "n": 17, "ruim": True}]
-        C.ler_remoto = lambda caminho, padrao="": (json.dumps(entradas)
-                                                   if caminho == C.ARQ_RESPOSTAS else "diario")
+        entradas = [{"p": marcador_pergunta, "r": marcador_resposta, "em": _em(0), "n": 17,
+                     "ruim": True, "pergunta": marcador_pergunta}]
+        placar = json.dumps({"Motor Fictício": {"codigo": {"usos": 3, "ok": 1, "ruim": 2}}})
+        C.ler_remoto = lambda caminho, padrao="": (
+            json.dumps(entradas) if caminho == C.ARQ_RESPOSTAS else
+            placar if caminho == C.ARQ_PLACAR else
+            "# Diário\n\n- **12/12 09:00** — aconteceu algo (Motor Fictício)")
         enviados = {}
 
         def chamar(mensagens, *a, **k):
@@ -201,8 +206,10 @@ class ReservaEntreConversas(Base):
         with patch.object(C, "chamar_llm", chamar), \
                 patch.object(C, "acrescentar_memoria", lambda *a, **k: True):
             A.autocriticar()
+        self.assertIn("prompt", enviados)
         self.assertNotIn(marcador_pergunta, enviados["prompt"])
         self.assertNotIn(marcador_resposta, enviados["prompt"])
+        self.assertIn("Motor Fictício · codigo — 2 de 3", enviados["prompt"])
 
 
 # ============================================================ 3. o que o cache guarda

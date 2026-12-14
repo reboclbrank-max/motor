@@ -2,27 +2,66 @@
 # -*- coding: utf-8 -*-
 """Autocrítica diária: ela lê o próprio diário e os feedbacks "ruim" do dono
 e escreve (no máximo) 3 lições de correção de comportamento — assinadas (auto).
-Assim ela se melhora sozinha, todos os dias, sem ninguém mandar."""
-import json
+Assim ela se melhora sozinha, todos os dias, sem ninguém mandar.
+
+De onde vem o feedback negativo (corrigido em 14/12/2026): do PLACAR agregado
+(`usos`/`ok`/`ruim` por motor e por categoria), escrito por `marcar_ultima_resposta_ruim`.
+Antes o código procurava `pergunta`/`ruim` no cache de respostas — duas chaves que nunca
+existiram —, então a lista saía vazia SEMPRE. Texto de pergunta marcada não é guardado: o
+sinal é só contagem, e nenhuma conversa é misturada neste prompt por causa disto."""
 import re
 
 import comum as C
 
 
+def feedback_negativo_agregado(limite=5):
+    """O que o dono marcou como ruim — do PLACAR, em contagem, sem nenhum texto de conversa.
+
+    Desencontro que existia aqui (corrigido em 14/12/2026): o código procurava as chaves
+    `pergunta` e `ruim` nas entradas do cache de respostas. Nenhuma das duas jamais existiu —
+    o cache grava `p`/`r`, e o feedback `/ruim` NÃO escreve no cache: `marcar_ultima_resposta_ruim`
+    anota no placar do motor (`usos`/`ok`/`ruim`, por categoria). Ou seja: a lista de "perguntas
+    ruins" era estruturalmente vazia, sempre, e o texto da pergunta marcada não existe guardado
+    em lugar nenhum — de propósito.
+
+    O sinal que EXISTE e é autorizado é agregado: qual motor, em qual tipo de pergunta, quantas
+    respostas o dono marcou como ruins. Nada de pergunta, resposta, número de conversa ou data.
+    """
+    try:
+        placar = C.carregar_placar()
+    except Exception:
+        return []
+    piores = []
+    for motor, categorias in (placar or {}).items():
+        if not isinstance(categorias, dict):
+            continue
+        for categoria, contas in categorias.items():
+            if not isinstance(contas, dict):
+                continue
+            try:
+                ruins = int(contas.get("ruim", 0) or 0)
+                usos = int(contas.get("usos", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if ruins <= 0:
+                continue
+            piores.append((ruins, usos, str(motor)[:40], str(categoria)[:20]))
+    piores.sort(key=lambda item: (-item[0], item[1], item[2], item[3]))
+    return [f"{motor} · {categoria} — {ruins} de {usos} marcada(s) como ruim"
+            for ruins, usos, motor, categoria in piores[:limite]]
+
+
 def autocriticar():
     diario = C.ler_remoto(C.ARQ_DIARIO, "")
     ultimas = [l for l in diario.splitlines() if l.strip().startswith("-")][-25:]
-    try:
-        respostas = json.loads(C.ler_remoto(C.ARQ_RESPOSTAS, "[]") or "[]")
-    except Exception:
-        respostas = []
-    ruins = [str(r.get("pergunta", ""))[:120] for r in respostas if r.get("ruim")][-5:]
+    ruins = feedback_negativo_agregado()
     if not ultimas and not ruins:
         return "Sem material para autocrítica hoje (diário vazio e nenhum feedback negativo)."
     prompt = (
         "Você é a Assistente Rebocl, fazendo sua AUTOCRÍTICA noturna.\n\n"
         "Seu diário de hoje (últimos acontecimentos):\n" + "\n".join(ultimas)[:2500]
-        + "\n\nPerguntas que o dono marcou como resposta ruim:\n"
+        + "\n\nMotores e tipos de pergunta que o dono marcou como resposta ruim "
+          "(contagem; sem texto de conversa):\n"
         + ("\n".join("- " + r for r in ruins) if ruins else "(nenhuma)")
         + "\n\nEscreva NO MÁXIMO 3 lições curtas e CONCRETAS de correção de comportamento "
           "para amanhã (só a lista, cada linha começando com '- '; se estiver tudo bem, "
