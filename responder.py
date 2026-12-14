@@ -830,7 +830,7 @@ def drenar_fila_respostas(orcamento_s=180):
         retirar(item)
         try:
             C.registrar_conversa(numero_p, texto_p, resposta_p, motor_p or "modo direto")
-            C.registrar_resposta_cache(texto_p, resposta_p)
+            C.registrar_resposta_cache(texto_p, resposta_p, numero_p)
         except Exception as e:
             C.log(f"fila: entregue e salva; registro auxiliar falhou ({type(e).__name__})")
 
@@ -1085,7 +1085,7 @@ def _principal_com_origem(dados):
             if resposta_p:
                 responder(numero, resposta_p, marca, extra=f"🧠 modo pensar — {info}")
                 try:
-                    C.registrar_resposta_cache(pergunta, resposta_p)
+                    C.registrar_resposta_cache(pergunta, resposta_p, numero)
                 except Exception:
                     pass
             else:
@@ -1182,17 +1182,24 @@ def _principal_com_origem(dados):
         if guardar_direto(numero, texto, marca):
             return 0
 
-        # cache exato: mesma pergunta já respondida → responde do próprio arquivo, sem motor
+        # cache exato: mesma pergunta já respondida NESTA conversa → responde do próprio
+        # arquivo, sem motor. Resposta de outra conversa NÃO serve de atalho: ela pode carregar
+        # decisão de outro assunto (ver `comum._entrada_do_cache`).
         try:
-            cache = C.cache_exato(texto)
+            cache = C.cache_exato(texto, numero)
+            procedencia = C.procedencia_do_cache(texto, numero) if cache else None
         except Exception:
-            cache = None
+            cache, procedencia = None, None
         # O cache também é atalho: se o que está guardado não responde à pergunta (foi resposta
         # errada de um dia ruim), ele não é reutilizado — o motor responde e sobrescreve a entrada.
         if cache and not atalho_serve(texto, cache, "cache exato"):
             cache = None
         if cache:
-            responder(numero, cache + "\n\n---\n\n_(🗄 do meu cache — você já fez essa pergunta)_", marca)
+            quando = ((procedencia or {}).get("em") or "").strip()
+            rodape_cache = ("_(🗄 do meu cache **desta conversa** — resposta de "
+                            + (quando or "data não registrada")
+                            + ". Se a decisão mudou depois disso, me diga que eu refaço.)_")
+            responder(numero, cache + "\n\n---\n\n" + rodape_cache, marca)
             C.registrar_diario(f"- **{C.agora().strftime('%d/%m %H:%M')}** — dono: "
                                f"{texto[:MAX_RESUMO].replace(chr(10), ' ')} → CACHE EXATO")
             return 0
@@ -1451,7 +1458,7 @@ def _principal_com_origem(dados):
             C.registrar_conversa(numero, texto, resposta, motor_nome or "modo direto")
             try:
                 if not resposta_falha and not usos and trabalho_atual is None:
-                    C.registrar_resposta_cache(texto, resposta)
+                    C.registrar_resposta_cache(texto, resposta, numero)
             except Exception as e:
                 C.log(f"cache de respostas: {e}")
             if not resposta_falha:
@@ -1464,17 +1471,28 @@ def _principal_com_origem(dados):
                                f"{texto[:MAX_RESUMO].replace(chr(10), ' ')} → eu: "
                                f"{resposta[:MAX_RESUMO].replace(chr(10), ' ')} ({motor_nome or 'modo direto'})")
         else:
-            reserva = None
+            reserva, procedencia = None, None
             try:
                 reserva = C.resposta_de_reserva(texto)
+                if reserva:
+                    procedencia = C.procedencia_da_reserva(texto)
             except Exception as e:
                 C.log(f"cérebro de reserva indisponível: {e}")
             garantir_pendencia(numero, texto, marca)
             if reserva:
+                _origem = ""
+                if procedencia:
+                    _n = procedencia.get("n")
+                    _origem = (" de " + (procedencia.get("em") or "data não registrada")
+                               + (f", na conversa #{_n}" if _n is not None
+                                  else ", de conversa não registrada"))
                 responder(numero,
                           "🗄 **Cérebro de reserva (100% meu, sem motores):** os motores online estão fora do ar "
-                          "agora, mas achei no meu próprio histórico uma resposta parecida com a sua pergunta:\n\n"
-                          "---\n\n" + reserva + "\n\n---",
+                          "agora, mas achei no meu próprio histórico uma resposta parecida com a sua pergunta"
+                          + _origem + ":\n\n"
+                          "---\n\n" + reserva + "\n\n---\n\n"
+                          "_(texto guardado como referência" + _origem + " — não é autorização para executar "
+                          "nada, e pode estar desatualizado)_",
                           marca, editar=aviso_pensando, pendente=True,
                           extra="Quando os motores voltarem eu respondo melhor. Essa resposta veio do meu arquivo de memória.")
                 C.registrar_diario(f"- **{C.agora().strftime('%d/%m %H:%M')}** — dono: "
