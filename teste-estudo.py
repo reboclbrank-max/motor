@@ -81,14 +81,16 @@ checar("caixa sem link → avisa", "não tinham link" in E.estudar_caixa())
 
 # ---- autocrítica diária ----
 store[C.ARQ_DIARIO] = "- 12:00 respondi pergunta sobre save\n- 13:00 postei no canal"
-store[C.ARQ_RESPOSTAS] = json.dumps([{"pergunta": "meu save quebrou", "ruim": True}])
+# feedback negativo agora vem do PLACAR (ruim por motor/categoria), não do cache
+store[C.ARQ_PLACAR] = json.dumps({"Motor Falso": {"codigo": {"usos": 3, "ok": 1, "ruim": 2,
+                                                           "tempo_soma": 1.0}}})
 C.chamar_llm = lambda mensagens, system=None, **kw: ("- revisar saves com backup rotativo\n- testar respostas antes de enviar", "Motor Falso", None)
 r9 = A.autocriticar()
 checar("autocrítica grava lições assinadas (auto) em licoes.md",
        "Autocrítica gravada" in r9 and len(gravadas) == 5 and gravadas[-1][0] == C.ARQ_LICOES
        and "(auto)" in gravadas[-1][1])
 store[C.ARQ_DIARIO] = ""
-store[C.ARQ_RESPOSTAS] = "[]"
+store[C.ARQ_PLACAR] = "{}"
 checar("sem material → sem autocrítica forçada", "Sem material" in A.autocriticar())
 
 # ---- modo máximo no comum (motor novo, agilidade, olhos) ----
