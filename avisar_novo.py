@@ -585,6 +585,10 @@ def verificar(gh=None, seco=True, agora=None, janela_inicial_horas=None):
     acao_i, motivo_i, novos_i = decidir_issues(itens_abertas, estado, ocupado, agora, respondidas,
                                                janela if primeira_vez else None)
     saida["avisados_issues"] = len(novos_i)
+    # `avisados` conta só comentários (contrato antigo); `avisados_total` conta os dois. Sem isso,
+    # um tique que acordou o chat por ISSUE sai com `avisados: 0` e quem lê a máquina entende
+    # "nada avisado" — foi o que a sonda de 15/12 mostrou no cenário de concorrência.
+    saida["avisados_total"] = len(novos_i)
     if acao_i == "avisar":
         saida["motivo"] = motivo_i
 
@@ -626,7 +630,8 @@ def verificar(gh=None, seco=True, agora=None, janela_inicial_horas=None):
         return saida
 
     if seco:
-        saida.update(estado="avisaria", avisados=len(novos))
+        saida.update(estado="avisaria", avisados=len(novos),
+                     avisados_total=len(novos) + saida.get("avisados_issues", 0))
         relatar(saida)
         return saida
 
@@ -686,10 +691,12 @@ def verificar(gh=None, seco=True, agora=None, janela_inicial_horas=None):
             raise RuntimeError("conflito_na_gravacao_final")
     except Exception as e:  # noqa: BLE001 — aviso saiu; só o registro não fechou
         saida.update(estado="aviso_enviado_estado_pendente", motivo=type(e).__name__,
-                     avisados=len(novos))
+                     avisados=len(novos),
+                     avisados_total=len(novos) + len(novos_i))
         relatar(saida)
         return saida
-    saida.update(estado="aviso_enviado", avisados=len(novos))
+    saida.update(estado="aviso_enviado", avisados=len(novos),
+                 avisados_total=len(novos) + len(novos_i))
     relatar(saida)
     return saida
 
