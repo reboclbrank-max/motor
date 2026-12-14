@@ -32,9 +32,12 @@ def verificar_links():
 
 
 def ultimas_do_diario(quantas=8):
+    """Contagem do que rolou — SEM falas: o diário guarda "dono: <fala> -> eu: <resposta>" de
+    conversas variadas, e a rotina manda o corpo dela para o motor. Texto de conversa fica fora.
+    """
     diario = C.ler_remoto(C.ARQ_DIARIO, "")
-    linhas = [l for l in diario.splitlines() if l.strip().startswith("- **")]
-    return linhas[-quantas:]
+    resumo = C.resumo_do_diario(diario, quantas)
+    return resumo.splitlines() if resumo else []
 
 
 def montar_rotina(modo):
@@ -86,7 +89,7 @@ def montar_rotina(modo):
 
     recentes = ultimas_do_diario()
     if recentes:
-        partes.append("### 💬 O que rolou nas conversas")
+        partes.append("### 💬 O que rolou nas conversas (contagem, sem falas)")
         partes += recentes
         partes.append("")
 

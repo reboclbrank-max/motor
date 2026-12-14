@@ -1780,13 +1780,83 @@ def _gravar_licao(texto):
     linha = "- " + (texto or "").replace("\n", " ").strip()[:200] + \
         f"  _(ensinado em {agora().strftime('%d/%m/%Y')})_"
     try:
-        acrescentar_memoria(ARQ_LICOES, linha,
-                            titulo="# Lições que o dono ensinou (obediência obrigatória)\n")
+        if not acrescentar_licoes([linha]):     # já estava lá: não repete (ver acrescentar_licoes)
+            log("lição já estava na memória: não repito")
+            return True
         log("lição nova gravada: " + linha[:60])
         return True
     except Exception as e:
         log(f"lição falhou: {str(e)[:80]}")
         return False
+
+
+def _normalizar_licao(linha):
+    """Forma comparável de uma lição: sem marcador, sem data, sem '(auto)', sem pontuação."""
+    texto = re.sub(r"^[-*\s]+", "", str(linha or ""))
+    texto = re.sub(r"_\(ensinado em [^)]*\)_|\(\d{2}/\d{2}/\d{4}\)|\(auto\)", " ", texto)
+    texto = re.sub(r"\[\[.*?\]\]", " ", texto)
+    texto = re.sub(r"[^0-9A-Za-zÀ-ÿ ]", " ", texto.lower())
+    return re.sub(r"\s+", " ", texto).strip()
+
+
+def resumo_das_licoes(texto=None, recentes=20):
+    """Lições que vão para o prompt: TODAS as do dono + as automáticas recentes, sem repetir.
+
+    Medido em 14/12/2026 no arquivo real: 275 linhas — **274 com `(auto)`** (a autocrítica grava até
+    3 por dia), **57 ocorrências de linha repetida exata**, 8 grupos de quase-duplicata, e 34.225
+    caracteres = **52% do prompt**. O critério aqui NÃO é corte por tamanho: é procedência e
+    repetição. Lição do dono entra sempre (é regra, inclusive as antigas e as compridas);
+    automática entra a mais recente, uma vez cada. O que fica de fora está declarado na última
+    linha, e o arquivo continua inteiro — nada é apagado do disco.
+    """
+    if texto is None:
+        texto = _ler_memoria(ARQ_LICOES, "")
+    linhas = [l.strip() for l in (texto or "").splitlines() if l.strip().startswith("-")]
+    if not linhas:
+        return ""
+    do_dono = [l for l in linhas if "(auto)" not in l]
+    automaticas = [l for l in linhas if "(auto)" in l]
+    vistas, sem_repeticao = set(), []
+    for linha in reversed(automaticas):          # de trás para frente: a mais recente manda
+        chave = _normalizar_licao(linha)
+        if not chave or chave in vistas:
+            continue
+        vistas.add(chave)
+        sem_repeticao.append(linha)
+    sem_repeticao.reverse()
+    mantidas = sem_repeticao[-recentes:] if recentes else sem_repeticao
+    omitidas = len(automaticas) - len(mantidas)
+    partes = do_dono + mantidas
+    if omitidas > 0:
+        partes.append(f"- ({omitidas} lição(ões) automática(s) antiga(s) fora deste prompt — "
+                      f"o arquivo completo está em {ARQ_LICOES})")
+    return "\n".join(partes)
+
+
+def acrescentar_licoes(linhas):
+    """Grava só as lições que ainda não estão no arquivo (comparação normalizada).
+
+    A autocrítica gravava até 3 lições por dia sem olhar o que já existia: em 14/12/2026 o arquivo
+    tinha 57 ocorrências de linha repetida. Repetir não ensina nada e incha o prompt. Nada é
+    apagado: só se evita gravar de novo o que já está lá. Devolve quantas foram gravadas.
+    """
+    novas = [l for l in (linhas or []) if str(l).strip()]
+    if not novas:
+        return 0
+    atual = _ler_memoria(ARQ_LICOES, "")
+    existentes = {_normalizar_licao(l) for l in (atual or "").splitlines() if l.strip()}
+    para_gravar, vistas = [], set()
+    for linha in novas:
+        chave = _normalizar_licao(linha)
+        if not chave or chave in existentes or chave in vistas:
+            continue
+        vistas.add(chave)
+        para_gravar.append(str(linha).strip())
+    if not para_gravar:
+        return 0
+    acrescentar_memoria(ARQ_LICOES, "\n".join(para_gravar),
+                        titulo="# Lições que o dono ensinou (obediência obrigatória)\n")
+    return len(para_gravar)
 
 
 def _capturar_licao(pergunta):
@@ -4079,6 +4149,26 @@ DELIM_REGRAS_FIM = "[FIM DAS REGRAS DA LOJA]"
 _CACHE_REGRAS = {"em": 0.0, "texto": "", "sha": "", "motivo": ""}
 
 
+def estado_do_arquivo(caminho):
+    """'existe' / 'nao_encontrado' / 'indisponivel' — 404 isolado não é prova de ausência.
+
+    Antes, uma leitura vazia virava "arquivo de regras vazio ou ausente": juntava duas coisas
+    diferentes e escondia se foi 404 (não existe nesse caminho) ou falha de acesso. Medido em
+    14/12/2026: o acesso ao repositório funciona (árvore de 534 arquivos lida, sem truncamento) e
+    nenhum caminho do repo contém 'regra' ou 'loja' — então `MEMORIA/regras-da-loja.md` é
+    **não encontrado**, não "indisponível".
+    """
+    try:
+        info = gh("GET", f"/repos/{REPO}/contents/{caminho}")
+    except RuntimeError as e:
+        if "→ HTTP 404:" in str(e):
+            return "nao_encontrado"
+        return "indisponivel"
+    except Exception:
+        return "indisponivel"
+    return "existe" if isinstance(info, dict) else "indisponivel"
+
+
 def regras_da_loja(forcar=False):
     """Carrega as regras da loja da ÚNICA fonte de autoridade: o repositório de memória.
 
@@ -4108,7 +4198,10 @@ def regras_da_loja(forcar=False):
         else:
             log(f"regras da loja carregadas: sha {sha[:12]}, {len(texto)} caracteres")
     elif not motivo:
-        motivo = "arquivo de regras vazio ou ausente"
+        estado = estado_do_arquivo(ARQ_REGRAS)
+        motivo = {"nao_encontrado": f"não encontrado no repositório de memória ({ARQ_REGRAS})",
+                  "existe": "arquivo de regras existe mas está vazio",
+                  }.get(estado, "indisponível (não consegui confirmar acesso)")
     _CACHE_REGRAS.update({"em": agora_s, "texto": texto, "sha": sha, "motivo": motivo})
     return texto, sha, motivo
 
@@ -5318,19 +5411,21 @@ def _montar_system_base(numero=None):
     manual = _ler_memoria("MEMORIA/manual.md", "")
     estado = _ler_memoria("MEMORIA/estado.md", "")
     longa = _ler_memoria(ARQ_LONGA, "")
-    licoes = _ler_memoria(ARQ_LICOES, "")
+    licoes = resumo_das_licoes(_ler_memoria(ARQ_LICOES, ""))
     diario = ler_remoto(ARQ_DIARIO, "")
     # do diário entra SÓ o agregado: as falas cruas são de conversas variadas e não vão para o
     # prompt do modelo (misturavam assunto de uma conversa na resposta de outra).
     resumo_diario = resumo_do_diario(diario, 15)
     banco_txt = banco_resumo()
     panorama_txt = "\n".join([l for l in ler_remoto(ARQ_RESUMO, "").splitlines() if l.strip()][-10:])
-    registro_conversa = ""
+    # O histórico DESTA conversa já vem como mensagens (`historico_da_conversa`, leitura completa
+    # dos comentários). Repetir aqui as últimas 25 linhas do registro custava ~9 KB de prompt
+    # duplicado por resposta; fica só o ponteiro para a memória de longo prazo da conversa.
     if numero:
-        log_conv = _ler_memoria(f"MEMORIA/conversas/issue-{numero}.md", "")
-        if log_conv:
-            linhas = [l for l in log_conv.splitlines() if l.strip().startswith("-")]
-            registro_conversa = "\n".join(linhas[-25:])
+        ponteiro_conversa = (f"Registro de longo prazo (fonte, se precisar reabrir): "
+                             f"MEMORIA/conversas/issue-{numero}.md — só desta conversa.")
+    else:
+        ponteiro_conversa = "Sem número de conversa nesta execução — nenhum registro próprio a apontar."
     imperio = _ler_memoria("MEMORIA/ESTADO-GERAL.md", "")[:1500]
     # Última medição real (gravada por casa.py). Leitura local e barata: o cérebro
     # sempre vê os números do dia, mesmo quando o motor resolver responder direto.
@@ -5454,8 +5549,8 @@ Quando o dono disser "me avise quando…", "quero ser avisado se…", "me lembra
 ### Panorama da memória (resumo semanal)
 {panorama_txt or "(ainda não gerado)"}
 
-### Esta conversa até agora — fonte: MEMORIA/conversas/issue-{numero or "?"}.md (só esta conversa)
-{registro_conversa or "(sem registro próprio desta conversa nesta execução)"}
+### Esta conversa — histórico completo vem nas mensagens desta conversa
+{ponteiro_conversa}
 """
 
 
@@ -5790,6 +5885,9 @@ def _impressao_da_conversa(numero):
 # --- decisão que muda FORA da conversa (comando direto, anotação, regra nova) ----------------
 # O que vale como fonte de decisão na memória da casa. O hash do conjunto é o carimbo: mudou
 # qualquer linha de qualquer uma delas e o atalho antigo deixa de valer — sem ninguém avisar.
+# Conferido em 14/12/2026: `regras-da-loja.md` NÃO existe no repositório de memória (árvore completa
+# lida, nenhum caminho com "regra"/"loja"; ver estado_do_arquivo). Fica na lista de propósito: se o
+# dono criar o arquivo, o carimbo muda e todo atalho antigo cai — que é o comportamento desejado.
 FONTES_DE_DECISAO = ("MEMORIA/regras-da-loja.md", "MEMORIA/anotacoes.md", "MEMORIA/memoria-longa.md")
 _CARIMBO = {"valor": None, "quando": 0.0}
 

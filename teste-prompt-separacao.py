@@ -83,18 +83,44 @@ class Base(unittest.TestCase):
 
 
 class ConversaAtual(Base):
-    def test_a_conversa_atual_recebe_o_proprio_registro(self):
-        self.assertIn("CONV17-MARCADOR", self.prompt(17))
+    """O contexto da conversa vem como MENSAGENS (`historico_da_conversa`), não repetido no system.
+
+    Antes o system repetia as últimas 25 linhas do registro da conversa — ~9 KB duplicados por
+    resposta, porque o mesmo conteúdo já ia nas mensagens. Agora o system só aponta o arquivo.
+    """
+
+    def _comentarios(self, numero):
+        base = {"user": {"login": "reboclbrank-max"}, "id": 0}
+        if numero == 17:
+            return [dict(base, id=1, body="CONV17-MARCADOR: pergunta desta conversa"),
+                    dict(base, id=2, body="resposta da própria 17")]
+        return [dict(base, id=3, body="CONV42-MARCADOR: pergunta da outra"),
+                dict(base, id=4, body="resposta da outra 42")]
+
+    def test_a_conversa_atual_recebe_o_proprio_historico(self):
+        with patch.object(C, "gh", lambda metodo, caminho, corpo=None: self._comentarios(
+                17 if "/issues/17/" in caminho else 42)):
+            historico = C.historico_da_conversa(17)
+        juntos = " ".join(m.get("content", "") for m in historico)
+        self.assertIn("CONV17-MARCADOR", juntos)
+        self.assertNotIn("CONV42-MARCADOR", juntos)
+
+    def test_system_aponta_o_registro_da_propria_conversa(self):
+        p = self.prompt(17)
+        self.assertIn("MEMORIA/conversas/issue-17.md", p)
+        self.assertNotIn("CONV17-MARCADOR", p)      # não duplica o que já vai nas mensagens
 
     def test_registro_da_outra_conversa_nao_entra(self):
-        self.assertNotIn("CONV42-MARCADOR", self.prompt(17))
-        self.assertNotIn("resposta da outra 42", self.prompt(17))
+        p = self.prompt(17)
+        self.assertNotIn("CONV42-MARCADOR", p)
+        self.assertNotIn("issue-42", p)
+        self.assertNotIn("resposta da outra 42", p)
 
-    def test_sem_conversa_informada_nao_entra_registro_nenhum(self):
+    def test_sem_conversa_informada_nao_aponta_registro_nenhum(self):
         p = self.prompt(None)
         self.assertNotIn("CONV17-MARCADOR", p)
         self.assertNotIn("CONV42-MARCADOR", p)
-        self.assertIn("sem registro próprio desta conversa", p)
+        self.assertNotIn("conversas/issue-", p)
 
 
 class FalasDoDiario(Base):
@@ -134,7 +160,7 @@ class MemoriaAutorizada(Base):
         p = self.prompt(17)
         for fonte in ("fonte: MEMORIA/manual.md", "fonte: MEMORIA/estado.md",
                       "fonte: MEMORIA/memoria-longa.md", "fonte: MEMORIA/licoes.md",
-                      "fonte: MEMORIA/conversas/issue-17.md", "só esta conversa"):
+                      "MEMORIA/conversas/issue-17.md", "só desta conversa"):
             self.assertIn(fonte, p, fonte)
 
 
