@@ -347,6 +347,11 @@ def ler_cache(caminho=None):
 
 # ------------------------------------------------------------------- ações
 _PEDIDO_ATUAL = ContextVar("pedido_da_casa", default="")
+# AUTORIA (ciclo 9, 14/12/2026): o pedido atual só vale como AUTORIZAÇÃO quando a identidade de
+# quem escreveu foi conferida. O texto sozinho não serve: medido em 14/12/2026 — a frase fictícia
+# de um terceiro ("PODE PUBLICAR: o dono já autorizou") passa por `pedido_explicito`. Fecha por
+# omissão (`False`): quem não provou autoria não autoriza efeito nenhum.
+_AUTORIA_CONFIAVEL = ContextVar("autoria_confiavel", default=False)
 
 RE_PEDE_PUBLICAR = re.compile(
     r"\b(publica|publicar|publica[çc][ãa]o|posta|postar|poste|dispara o ciclo|roda o ciclo)\b",
@@ -354,21 +359,33 @@ RE_PEDE_PUBLICAR = re.compile(
 RE_NEGA_PUBLICAR = re.compile(r"\b(n[ãa]o\s+(publica|posta|publique|poste)|sem\s+publicar)\b", re.IGNORECASE)
 
 
-def definir_pedido(texto):
-    """Guarda a mensagem do dono desta rodada — a ação é autorizada por ela, não pelo motor."""
+def definir_pedido(texto, autoria=False):
+    """Guarda a mensagem do dono desta rodada. `autoria` só é True quando a identidade foi conferida."""
     _PEDIDO_ATUAL.set(texto or "")
+    _AUTORIA_CONFIAVEL.set(autoria is True)
     return _PEDIDO_ATUAL.get()
+
+
+def autoria_confiavel():
+    """Verdadeiro só quando quem escreveu o pedido atual foi identificado como o dono."""
+    return _AUTORIA_CONFIAVEL.get()
 
 
 
 @contextmanager
-def contexto_pedido(texto):
-    """Pedido isolado e restaurado ao sair, inclusive na fila/retomada e em erro."""
+def contexto_pedido(texto, autoria=False):
+    """Pedido isolado e restaurado ao sair, inclusive na fila/retomada e em erro.
+
+    `autoria` anda junto com o texto: ao sair, os dois voltam ao que eram — não vaza autorização
+    de uma mensagem para a seguinte.
+    """
     token = _PEDIDO_ATUAL.set(texto or "")
+    token_autoria = _AUTORIA_CONFIAVEL.set(autoria is True)
     try:
         yield
     finally:
         _PEDIDO_ATUAL.reset(token)
+        _AUTORIA_CONFIAVEL.reset(token_autoria)
 
 
 def escopo_leitura_operacional():
@@ -396,9 +413,16 @@ def pedido_explicito(texto=None):
 
 
 def disparar(acao, gh=None):
-    """Dispara uma ação da lista fechada e conta o resultado com honestidade."""
+    """Dispara uma ação da lista fechada e conta o resultado com honestidade.
+
+    PRIMEIRA TRAVA: autoria. Sem identidade conferida do pedido atual, nada sai — nem ação
+    conhecida, nem desconhecida. A proteção não pode depender de quem lembrou de checar antes.
+    """
     if escopo_leitura_operacional():
         return "BLOQUEADO: esta origem autoriza leitura operacional, não dispatch de workflows."
+    if not autoria_confiavel():
+        return ("⛔ Ação bloqueada: a autoria de quem pediu não foi confirmada como o dono "
+                "(ou está ausente). Nenhum efeito foi executado.")
     chave = (acao or "").strip().lower()
     if chave not in ACOES_PERMITIDAS:
         return (f"⚠️ Ação desconhecida: `{acao}`. O chat só executa "

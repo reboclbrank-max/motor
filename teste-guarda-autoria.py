@@ -48,13 +48,14 @@ class TextoNaoEhAProtecao(unittest.TestCase):
 
     def test_publicar_sem_autorizacao_declarada_fica_bloqueado(self):
         self.assertFalse(A.permitido("PUBLICAR", "", "posso publicar amanhã?",
-                                     publicar_autorizado=False))
+                                     publicar_autorizado=False, autoria_confiavel=True))
 
     def test_publicar_com_autorizacao_declarada_passa(self):
-        self.assertTrue(A.permitido("PUBLICAR", "", "", publicar_autorizado=True))
+        self.assertTrue(A.permitido("PUBLICAR", "", "", publicar_autorizado=True,
+                                    autoria_confiavel=True))
 
     def test_tipo_desconhecido_nao_bloqueia_leitura(self):
-        self.assertTrue(A.permitido("PESQUISAR", "", ""))
+        self.assertTrue(A.permitido("PESQUISAR", "", "", autoria_confiavel=False))
 
 
 class VarreduraIgnoreTerceiro(unittest.TestCase):

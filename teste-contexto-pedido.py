@@ -12,10 +12,15 @@ class ContextoPedido(unittest.TestCase):
         casa.definir_pedido('')
         self.addCleanup(casa.definir_pedido,'')
     def test_pedido_explicito_da_propria_mensagem_preservado(self):
-        with T.contexto_mensagem(42,'a42','publica o ciclo'):
+        with T.contexto_mensagem(42,'a42','publica o ciclo',autoria=True):
             with patch.object(C,'gh',return_value={}) as gh:
                 self.assertIn('disparado',casa.disparar('publicar'));self.assertEqual(gh.call_count,1)
         self.assertFalse(casa.pedido_explicito())
+    def test_texto_igual_sem_autoria_conferida_nao_dispara(self):
+        """CICLO 9: o mesmo texto, sem identidade conferida, não executa nada."""
+        with T.contexto_mensagem(42,'a42','publica o ciclo'):
+            with patch.object(C,'gh',return_value={}) as gh:
+                self.assertIn('autoria',casa.disparar('publicar'));gh.assert_not_called()
     def test_contexto_interno_nao_herda_pedido_externo_e_restaura(self):
         with T.contexto_mensagem(42,'a42','publica o ciclo'):
             self.assertTrue(casa.pedido_explicito())
