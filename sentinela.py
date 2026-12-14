@@ -126,7 +126,7 @@ def disparar_reprocessamento(item, diag):
     try:
         C.gh("POST", f"/repos/{C.REPO_ROBO}/actions/workflows/chat.yml/dispatches", {"ref": "main"})
         tentativas[item["comentario_id"]] = tentativas.get(item["comentario_id"], 0) + 1
-        C.log(f"reprocessamento disparado: conversa #{item['numero']} comentário {item['comentario_id']}")
+        C.log('reprocessamento disparado (log público: sem número de conversa nem de comentário)')
         return True
     except Exception as e:
         C.log(f"reprocessamento falhou: {e}")

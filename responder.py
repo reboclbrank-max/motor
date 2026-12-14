@@ -954,7 +954,9 @@ def _principal_com_origem(dados):
             C.log(f"tempo: não consegui registrar ({e})")
 
     numero, texto, marca, origem = dados["numero"], dados["texto"], dados["marca"], dados.get("origem", "?")
-    C.log(f"origem: {origem} | conversa #{numero} | marca: {marca} | caracteres: {len(texto)}")
+    # LOG PÚBLICO (o chat roda no repositório público): nada de número de conversa, marca de
+    # mensagem nem conteúdo — só o agregado que serve para diagnóstico.
+    C.log(f"origem: {origem} | caracteres: {len(texto)}")
     if not numero:
         return 0
 
@@ -1483,9 +1485,11 @@ def _principal_com_origem(dados):
                 _origem = ""
                 if procedencia:
                     _n = procedencia.get("n")
+                    _onde = ("desta conversa" if _n is not None and _n == numero else
+                             "de outra conversa" if _n is not None else
+                             "de conversa não registrada")
                     _origem = (" de " + (procedencia.get("em") or "data não registrada")
-                               + (f", na conversa #{_n}" if _n is not None
-                                  else ", de conversa não registrada"))
+                               + ", " + _onde)
                 responder(numero,
                           "🗄 **Cérebro de reserva (100% meu, sem motores):** os motores online estão fora do ar "
                           "agora, mas achei no meu próprio histórico uma resposta parecida com a sua pergunta"

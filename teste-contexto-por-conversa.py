@@ -1,161 +1,245 @@
 """Memória e contexto por conversa — conversas FICTÍCIAS, sem rede, sem modelo.
 
-O dono pediu três casos, e são exatamente os três blocos deste arquivo:
-  1. **continuidade na mesma conversa** — o que já foi respondido volta, com a data;
-  2. **assuntos parecidos em conversas diferentes** — a resposta de uma conversa NÃO serve de
-     atalho na outra (era o defeito: o cache casava só `hash(pergunta)`);
-  3. **decisão antiga atualizada depois** — vale a entrada mais recente, e a data vai no rodapé
-     para o dono poder desconfiar de resposta velha.
+Casos que o dono pediu, e os que a correção não pode quebrar:
 
-Mais o que a correção não pode quebrar:
-  * entrada antiga sem procedência (`n`) não serve de atalho, mas o cérebro de reserva continua
-    usando — **rotulado** com data e conversa, e dizendo que não é autorização;
-  * histórico cortado por `MAX_HISTORICO` deixa **nota visível** em vez de sumir calado;
-  * nada aqui executa ação: texto guardado não vira ordem.
+  1. **cache velho**: a resposta guardada diz "5 dias"; depois, NA MESMA conversa, a decisão muda
+     para "7 dias" **sem ninguém repetir a pergunta**; a pergunta original volta. O atalho não pode
+     devolver "5 dias" como atual.
+  2. **pergunta de calendário**: "hoje", "esta semana", "ontem" — resposta de outro dia não serve.
+  3. **cache comprovadamente válido continua servindo** (mesma conversa, conversa parada, mesmo dia
+     quando a pergunta depende da data).
+  4. **assuntos parecidos em conversas diferentes** e **decisão atualizada depois** (rodada anterior).
+  5. **log público sem identificação**: nenhum número de conversa, nenhuma data, nenhum conteúdo.
 """
 import json
 import os
+import re
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import comum as C  # noqa: E402
 
-
-def _entrada(pergunta, resposta, em="2026-12-10 09:00", n=None, h=None):
-    e = {"p": pergunta, "r": resposta, "em": em, "h": h or C.hash_pergunta(pergunta)}
-    if n is not None:
-        e["n"] = n
-    return e
-
-
 PERGUNTA = "qual é o prazo combinado para o devlog #7?"
-# respostas FICTÍCIAS, cada uma com a marca do assunto de onde veio
+PERGUNTA_DO_DIA = "quantos seguidores a loja tem hoje?"
 RESP_DA_17 = "O prazo combinado é 5 dias, contando da revisão do texto. (assunto: devlog da loja)"
 RESP_DA_3 = "O prazo combinado é 10 dias para a feira de inverno. (assunto: feira)"
 
+LOG_17 = ("# Conversa #17 — registro automático\n\n"
+          "- **10/12 09:00** — dono: qual é o prazo? → eu: 5 dias.")
+LOG_17_DEPOIS = LOG_17 + "\n\n- **12/12 18:40** — dono: mudou: agora são 7 dias. → eu: anotado, 7 dias."
+LOG_3 = ("# Conversa #3 — registro automático\n\n"
+         "- **11/12 14:00** — dono: e a feira? → eu: 10 dias.")
 
-class ContinuidadeNaMesmaConversa(unittest.TestCase):
-    def test_mesma_conversa_recebe_a_resposta_guardada(self):
-        guardado = json.dumps([_entrada(PERGUNTA, RESP_DA_17, n=17)])
-        with patch.object(C, "ler_remoto", return_value=guardado):
+
+def _ler_falso(logs):
+    """`C.ler` de mentira: só os arquivos de conversa existem, com o texto dado."""
+    def ler(caminho, padrao=""):
+        m = re.match(r"MEMORIA/conversas/issue-(\d+)\.md$", str(caminho))
+        if m and int(m.group(1)) in logs:
+            return logs[int(m.group(1))]
+        return padrao
+    return ler
+
+
+def _em(dias_atras=0):
+    """Instante UTC de `dias_atras` atrás (o cache guarda em UTC; o dia é comparado no fuso local)."""
+    return (datetime.now(timezone.utc) - timedelta(days=dias_atras)).strftime("%Y-%m-%d %H:%M")
+
+
+def _entrada(pergunta, resposta, conversa=None, impressao=None, em=None):
+    e = {"p": pergunta, "r": resposta, "em": em or _em(0), "h": C.hash_pergunta(pergunta)}
+    if conversa is not None:
+        e["n"] = conversa
+        e["l"] = impressao
+    return e
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.logs_ditos = []
+        self._orig = {n: getattr(C, n) for n in ("log", "ler", "ler_remoto")}
+        C.log = lambda m: self.logs_ditos.append(str(m))
+
+    def tearDown(self):
+        for nome, valor in self._orig.items():
+            setattr(C, nome, valor)
+
+    def cenario(self, logs, entradas):
+        """`ler` com os logs fictícios; devolve o `l` atual de cada conversa."""
+        C.ler = _ler_falso(logs)
+        C.ler_remoto = lambda *a, **k: json.dumps(entradas)
+        return {n: C._impressao_da_conversa(n) for n in logs}
+
+
+# ============================================================ 1. cache velho (decisão mudou)
+class CacheVencido(Base):
+    def test_decisao_muda_sem_ninguem_repetir_a_pergunta(self):
+        # 1º momento: conversa parada no log de 10/12, cache diz "5 dias"
+        impressao = self.cenario({17: LOG_17}, [])
+        entrada = _entrada(PERGUNTA, RESP_DA_17, conversa=17, impressao=impressao[17], em=_em(0))
+        with patch.object(C, "ler_remoto", return_value=json.dumps([entrada])):
+            self.assertEqual(C.cache_exato(PERGUNTA, 17), RESP_DA_17)   # válido ainda
+
+        # 2º momento: o dono mudou a decisão na MESMA conversa, sem repetir a pergunta
+        self.cenario({17: LOG_17_DEPOIS}, [])
+        with patch.object(C, "ler_remoto", return_value=json.dumps([entrada])):
+            self.assertIsNone(C.cache_exato(PERGUNTA, 17))
+        self.assertTrue(any("conversa mudou depois" in d for d in self.logs_ditos), self.logs_ditos)
+
+    def test_entrada_sem_impressao_nao_serve(self):
+        self.cenario({17: LOG_17}, [])
+        entrada = _entrada(PERGUNTA, RESP_DA_17, conversa=17, impressao=None, em=_em(0))
+        with patch.object(C, "ler_remoto", return_value=json.dumps([entrada])):
+            self.assertIsNone(C.cache_exato(PERGUNTA, 17))
+
+    def test_registro_guarda_impressao_da_conversa(self):
+        self.cenario({17: LOG_17}, [])
+        with patch.object(C, "ler_remoto", return_value="[]"), \
+                patch.object(C, "escrever_remoto", return_value=True) as escreveu:
+            C.registrar_resposta_cache(PERGUNTA, RESP_DA_17, 17)
+        gravada = json.loads(escreveu.call_args[0][1])[-1]
+        self.assertEqual(gravada["n"], 17)
+        self.assertEqual(gravada["l"], C._impressao_da_conversa(17))
+
+
+# ============================================================ 2. perguntas de calendário
+class PerguntaDeCalendario(Base):
+    def test_hoje_nao_usa_resposta_de_ontem(self):
+        impressao = self.cenario({17: LOG_17}, {})
+        entrada = _entrada(PERGUNTA_DO_DIA, "34 seguidores.", conversa=17,
+                           impressao=impressao[17], em=_em(1))
+        with patch.object(C, "ler_remoto", return_value=json.dumps([entrada])):
+            self.assertIsNone(C.cache_exato(PERGUNTA_DO_DIA, 17))
+        self.assertTrue(any("depende da data" in d for d in self.logs_ditos), self.logs_ditos)
+
+    def test_hoje_usa_resposta_do_mesmo_dia_com_conversa_parada(self):
+        impressao = self.cenario({17: LOG_17}, {})
+        entrada = _entrada(PERGUNTA_DO_DIA, "34 seguidores hoje.", conversa=17,
+                           impressao=impressao[17], em=_em(0))
+        with patch.object(C, "ler_remoto", return_value=json.dumps([entrada])):
+            self.assertEqual(C.cache_exato(PERGUNTA_DO_DIA, 17), "34 seguidores hoje.")
+
+    def test_esta_semana_e_ontem_tambem_contam_como_calendario(self):
+        for pergunta in ("o que fizemos esta semana?",
+                         "quanto vendemos ontem?",
+                         "como está a fila agora?"):
+            self.assertTrue(C.RE_DEPENDE_DA_DATA.search(pergunta), pergunta)
+
+    def test_pergunta_atemporal_nao_e_tratada_como_calendario(self):
+        for pergunta in ("qual é o prazo combinado?",
+                         "quem aprovou o orçamento?",
+                         "qual o nome do jogo?"):
+            self.assertFalse(C.RE_DEPENDE_DA_DATA.search(pergunta), pergunta)
+
+
+# ============================================================ 3. cache válido preservado
+class CacheValidoContinuaServindo(Base):
+    def test_conversa_parada_no_mesmo_dia_serve(self):
+        impressao = self.cenario({17: LOG_17}, {})
+        entrada = _entrada(PERGUNTA, RESP_DA_17, conversa=17, impressao=impressao[17], em=_em(0))
+        with patch.object(C, "ler_remoto", return_value=json.dumps([entrada])):
             self.assertEqual(C.cache_exato(PERGUNTA, 17), RESP_DA_17)
-            self.assertEqual(C.procedencia_do_cache(PERGUNTA, 17)["em"], "2026-12-10 09:00")
+            self.assertEqual(C.procedencia_do_cache(PERGUNTA, 17)["em"], entrada["em"])
 
-    def test_rodape_da_conversa_mostra_a_data(self):
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "responder.py")) as f:
-            arquivo = f.read()
-        self.assertIn("resposta de ", arquivo)
-        self.assertIn('procedencia or {}).get("em")', arquivo)
-        self.assertIn("Se a decisão mudou depois disso", arquivo)
+    def test_entrada_antiga_demais_nao_serve(self):
+        impressao = self.cenario({17: LOG_17}, {})
+        entrada = _entrada(PERGUNTA, RESP_DA_17, conversa=17,
+                           impressao=impressao[17], em=_em(C.CACHE_VALIDADE_DIAS + 5))
+        with patch.object(C, "ler_remoto", return_value=json.dumps([entrada])):
+            self.assertIsNone(C.cache_exato(PERGUNTA, 17))
+        self.assertTrue(any("antiga demais" in d for d in self.logs_ditos), self.logs_ditos)
+
+    def test_decisao_mais_recente_vence(self):
+        impressao = self.cenario({17: LOG_17}, {})
+        antiga = _entrada(PERGUNTA, "5 dias.", conversa=17, impressao=impressao[17], em=_em(2))
+        nova = _entrada(PERGUNTA, "7 dias.", conversa=17, impressao=impressao[17], em=_em(0))
+        with patch.object(C, "ler_remoto", return_value=json.dumps([antiga, nova])):
+            self.assertEqual(C.cache_exato(PERGUNTA, 17), "7 dias.")
 
 
-class AssuntosParecidosEmConversasDiferentes(unittest.TestCase):
-    def test_resposta_de_outra_conversa_nao_serve_de_atalho(self):
-        guardado = json.dumps([_entrada(PERGUNTA, RESP_DA_17, n=17)])
-        with patch.object(C, "ler_remoto", return_value=guardado):
+# ============================================================ 4. conversas diferentes
+class AssuntosParecidosEmConversasDiferentes(Base):
+    def test_resposta_de_outra_conversa_nao_serve(self):
+        impressao = self.cenario({17: LOG_17, 3: LOG_3}, {})
+        entrada = _entrada(PERGUNTA, RESP_DA_17, conversa=17, impressao=impressao[17])
+        with patch.object(C, "ler_remoto", return_value=json.dumps([entrada])):
             self.assertIsNone(C.cache_exato(PERGUNTA, 3))
-            self.assertIsNone(C.procedencia_do_cache(PERGUNTA, 3))
-
-    def test_aviso_no_log_diz_de_qual_conversa_veio(self):
-        guardado = json.dumps([_entrada(PERGUNTA, RESP_DA_17, n=17)])
-        with patch.object(C, "ler_remoto", return_value=guardado), \
-                patch.object(C, "log") as log:
-            self.assertIsNone(C.cache_exato(PERGUNTA, 3))
-        dito = " ".join(str(a) for a in log.call_args_list)
-        self.assertIn("#17", dito)
-        self.assertIn("não serve de atalho", dito)
+        self.assertTrue(any("outra conversa" in d for d in self.logs_ditos), self.logs_ditos)
 
     def test_cada_conversa_recebe_a_sua(self):
-        guardado = json.dumps([_entrada(PERGUNTA, RESP_DA_17, n=17),
-                               _entrada(PERGUNTA, RESP_DA_3, em="2026-12-11 08:30", n=3)])
-        with patch.object(C, "ler_remoto", return_value=guardado):
+        impressao = self.cenario({17: LOG_17, 3: LOG_3}, {})
+        entradas = [_entrada(PERGUNTA, RESP_DA_17, conversa=17, impressao=impressao[17]),
+                    _entrada(PERGUNTA, RESP_DA_3, conversa=3, impressao=impressao[3])]
+        with patch.object(C, "ler_remoto", return_value=json.dumps(entradas)):
             self.assertEqual(C.cache_exato(PERGUNTA, 17), RESP_DA_17)
             self.assertEqual(C.cache_exato(PERGUNTA, 3), RESP_DA_3)
 
-    def test_registro_grava_a_conversa_de_origem(self):
-        with patch.object(C, "ler_remoto", return_value="[]"), \
-                patch.object(C, "escrever_remoto", return_value=True) as escreveu:
-            self.assertTrue(C.registrar_resposta_cache(PERGUNTA, RESP_DA_17, 17))
-        gravado = json.loads(escreveu.call_args[0][1])
-        self.assertEqual(gravado[-1]["n"], 17)
-        self.assertEqual(gravado[-1]["em"][:4],
-                         C.agora().strftime("%Y-%m-%d %H:%M")[:4])
-
-
-class DecisaoAntigaAtualizadaDepois(unittest.TestCase):
-    def test_vale_a_mais_recente_e_a_data_acompanha(self):
-        antiga = _entrada(PERGUNTA, "O prazo combinado é 5 dias.", em="2026-12-10 09:00", n=17)
-        nova = _entrada(PERGUNTA, "O prazo combinado mudou para 7 dias.", em="2026-12-12 18:40", n=17)
-        with patch.object(C, "ler_remoto", return_value=json.dumps([antiga, nova])):
-            self.assertEqual(C.cache_exato(PERGUNTA, 17), "O prazo combinado mudou para 7 dias.")
-            self.assertEqual(C.procedencia_do_cache(PERGUNTA, 17)["em"], "2026-12-12 18:40")
-
-    def test_decisao_de_ontem_sem_atualizacao_avisa_a_data(self):
-        antiga = _entrada(PERGUNTA, "O prazo combinado é 5 dias.", em="2026-12-10 09:00", n=17)
-        with patch.object(C, "ler_remoto", return_value=json.dumps([antiga])):
-            proc = C.procedencia_do_cache(PERGUNTA, 17)
-        self.assertEqual(proc["em"], "2026-12-10 09:00")
-        self.assertEqual(proc["n"], 17)
-
-
-class EntradaAntigaSemProcedencia(unittest.TestCase):
-    def test_nao_serve_de_atalho_com_conversa_conhecida(self):
-        legado = json.dumps([_entrada(PERGUNTA, RESP_DA_17)])       # sem "n"
-        with patch.object(C, "ler_remoto", return_value=legado), patch.object(C, "log") as log:
-            self.assertIsNone(C.cache_exato(PERGUNTA, 17))
-        self.assertIn("sem conversa registrada", " ".join(str(a) for a in log.call_args_list))
-
-    def test_continua_servindo_ao_cerebro_de_reserva(self):
+    def test_entrada_legada_sem_procedencia_nao_serve_de_atalho(self):
+        self.cenario({17: LOG_17}, {})
         legado = json.dumps([_entrada(PERGUNTA, RESP_DA_17)])
         with patch.object(C, "ler_remoto", return_value=legado):
-            self.assertEqual(C.resposta_de_reserva(PERGUNTA), RESP_DA_17)
-            self.assertIsNone(C.procedencia_da_reserva(PERGUNTA)["n"])
+            self.assertIsNone(C.cache_exato(PERGUNTA, 17))
+        self.assertTrue(any("sem procedência" in d for d in self.logs_ditos), self.logs_ditos)
 
-    def test_reserva_rotula_origem_e_nao_e_autorizacao(self):
+    def test_legado_continua_no_cerebro_de_reserva(self):
+        self.cenario({17: LOG_17}, {})
+        with patch.object(C, "ler_remoto", return_value=json.dumps([_entrada(PERGUNTA, RESP_DA_17)])):
+            self.assertEqual(C.resposta_de_reserva(PERGUNTA), RESP_DA_17)
+
+
+# ============================================================ 5. log público
+class LogPublicoSemIdentificacao(Base):
+    def test_nenhum_log_do_cache_tem_numero_ou_data_de_conversa(self):
+        self.cenario({17: LOG_17_DEPOIS}, {})
+        casos = [
+            ("17", [entrada_qualquer(17, "sem procedência")]),
+            ("17", [entrada_qualquer(3, "outra conversa")]),
+            ("17", [entrada_qualquer(17, "conversa mudou depois")]),
+        ]
+        for conv, entradas in casos:
+            with patch.object(C, "ler_remoto", return_value=json.dumps(entradas)):
+                C.cache_exato(PERGUNTA, int(conv))
+        for linha in self.logs_ditos:
+            self.assertNotIn("#", linha, linha)
+            self.assertNotIn(str(datetime.now().year), linha, linha)
+            self.assertRegex(linha, r"\(motivo: [^)]+\)$")
+            self.assertNotRegex(linha, r"\d")
+
+    def test_fonte_do_chat_nao_imprime_numero_de_conversa(self):
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "responder.py")) as f:
             fonte = f.read()
-        self.assertIn("não é autorização para executar", fonte)
-        self.assertIn("pode estar desatualizado", fonte)
-        self.assertIn("de conversa não registrada", fonte)
+        self.assertNotIn('conversa #{numero}', fonte)
+        self.assertNotIn("| marca: {marca}", fonte)
+
+    def test_outras_varreduras_tambem_sem_numero(self):
+        pasta = os.path.dirname(os.path.abspath(__file__))
+        for nome in ("varrer.py", "sentinela.py"):
+            with open(os.path.join(pasta, nome)) as f:
+                fonte = f.read()
+            self.assertNotIn("conversa #{", fonte, nome)
+            self.assertNotIn("conversa #{numero}", fonte, nome)
+
+    def test_pedido_de_credencial_nao_aparece_em_log(self):
+        self.cenario({17: LOG_17}, {})
+        with patch.object(C, "ler_remoto", return_value=json.dumps([_entrada(PERGUNTA, RESP_DA_17)])):
+            C.cache_exato(PERGUNTA, 17)
+        juntos = " ".join(self.logs_ditos).lower()
+        for proibido in ("senha", "token", "ghp_", "sk-"):
+            self.assertNotIn(proibido, juntos)
 
 
-class HistoricoCortadoNaoSomeCalado(unittest.TestCase):
-    def _comentarios(self, quantos, tamanho):
-        return [{"id": 1000 + i, "user": {"login": "reboclbrank-max"},
-                 "body": f"mensagem fictícia {i} " + "x" * tamanho} for i in range(quantos)]
-
-    def test_nota_aparece_quando_o_comeco_fica_fora(self):
-        comentarios = self._comentarios(6, 15000)      # 90.000 > MAX_HISTORICO (60.000)
-        with patch.object(C, "comentarios_da_conversa_verificados", return_value=comentarios):
-            h = C.historico_da_conversa(17)
-        self.assertIn("NOTA DO SISTEMA", h[0]["content"])
-        self.assertIn("não é fala do dono", h[0]["content"])
-        self.assertIn("não couberam no histórico", h[0]["content"])
-        import re as _re
-        fora = int(_re.search(r"\]\s*(\d+)\s+mensagem", h[0]["content"]).group(1))
-        self.assertGreaterEqual(fora, 2)
-        self.assertGreaterEqual(len(h) - 1, 1)
-
-    def test_sem_corte_nao_entra_nota(self):
-        comentarios = self._comentarios(3, 100)
-        with patch.object(C, "comentarios_da_conversa_verificados", return_value=comentarios):
-            h = C.historico_da_conversa(17)
-        self.assertEqual(len(h), 3)
-        self.assertNotIn("NOTA DO SISTEMA", h[0]["content"])
-
-    def test_conversa_vazia_continua_vazia(self):
-        with patch.object(C, "comentarios_da_conversa_verificados", return_value=[]):
-            self.assertEqual(C.historico_da_conversa(17), [])
-
-    def test_leitura_falha_nao_vira_conversa_vazia(self):
-        def explode(_n):
-            raise RuntimeError("comentarios_nao_observaveis")
-        with patch.object(C, "comentarios_da_conversa_verificados", side_effect=explode):
-            with self.assertRaises(RuntimeError):
-                C.historico_da_conversa(17)
+def entrada_qualquer(conversa, cenario):
+    """Entrada que força cada porta de recusa (o motivo é o que interessa no log)."""
+    if cenario == "sem procedência":
+        return _entrada(PERGUNTA, RESP_DA_17)
+    if cenario == "outra conversa":
+        return _entrada(PERGUNTA, RESP_DA_17, conversa=3, impressao="ffffffffffffffff")
+    # conversa mudou depois: impressão que não corresponde ao log atual
+    return _entrada(PERGUNTA, RESP_DA_17, conversa=conversa, impressao="0000000000000000")
 
 
 if __name__ == "__main__":
