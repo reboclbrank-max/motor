@@ -8,7 +8,9 @@ troca automática (Gemini, Groq, OpenRouter grátis, Pollinations sem chave,
 HuggingFace, Cerebras, Mistral e um motor personalizado).
 """
 import base64
+import contextvars
 import difflib
+import functools
 import hashlib
 import http.client
 import html as _html
@@ -18,8 +20,10 @@ import os
 import random
 import re
 import socket
+import threading
 import time
 import unicodedata
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -124,6 +128,265 @@ MISTRAL_MODELO = os.environ.get("MISTRAL_MODELO", "mistral-small-latest").strip(
 
 MAX_HISTORICO = 60000   # histórico lido por resposta (dobrado na v3.3)
 MAX_SAIDA = 6000
+# ---- LIMITES DE CUSTO (desligados por padrão: 0 = sem limite) --------------------------------
+# Motivo: uma mensagem pode percorrer a fila de motores DUAS vezes, mais o salva-vidas e o motor
+# local. Sem teto, um dia ruim de provedores vira dezenas de chamadas por mensagem. Aqui os tetos
+# são explícitos, contados e informados — e o chat NUNCA inventa resposta quando o teto estoura.
+# `MOTOR_MAX_TENTATIVAS` conta só chamadas REMOTAS; `MOTOR_TEMPO_TOTAL` é o relógio de parede da
+# chamada inteira (inclui espera entre passadas e o motor local); `MOTOR_MAX_TOKENS` é o teto de
+# saída por resposta que vai no corpo do pedido.
+MARCA_LIMITE = "LIMITE:"
+MARCA_CONFIG = "CONFIG:"
+LIMITES_PADRAO = {"tentativas": 0, "segundos": 0.0, "tokens": 0, "http": 0}
+
+
+class LimiteInvalido(Exception):
+    """Configuração de limite inválida. Nunca é convertida em "sem limite" por baixo do pano."""
+
+
+def limites_do_motor(ambiente=None):
+    """Limite configurado para UMA chamada de `chamar_llm`.
+
+    Regra (revisão de 15/12/2026):
+      - variável AUSENTE ou vazia -> 0 = sem limite, que é o comportamento de hoje;
+      - número válido             -> o limite;
+      - valor inválido (texto, negativo, fração onde se espera inteiro) -> `LimiteInvalido`.
+
+    Antes, valor inválido caía calado em 0: quem digitasse `MOTOR_MAX_TENTATIVAS=dez` acharia
+    que tinha limitado e seguiria sem limite nenhum — o oposto de proteger. Agora a chamada é
+    recusada com a marca `CONFIG:` e o chat diz o que corrigir. Zero explícito continua sendo
+    "sem limite", mas fica registrado no log (é escolha, não acidente).
+    """
+    amb = os.environ if ambiente is None else ambiente
+    problemas = []
+
+    def _ler(nome, inteiro):
+        try:
+            bruto = amb.get(nome)
+        except Exception:
+            bruto = None
+        if bruto is None or str(bruto).strip() == "":
+            return 0.0 if not inteiro else 0      # ausente = sem limite, igual a hoje
+        texto = str(bruto).strip().replace(",", ".")
+        try:
+            valor = float(texto)
+        except ValueError:
+            problemas.append(f"{nome}={bruto!r} não é número")
+            return None
+        if valor != valor or valor in (float("inf"), float("-inf")):
+            problemas.append(f"{nome}={bruto!r} não é número finito")
+            return None
+        if valor < 0:
+            problemas.append(f"{nome}={bruto!r} é negativo (use 0 para 'sem limite')")
+            return None
+        if inteiro and valor != int(valor):
+            problemas.append(f"{nome}={bruto!r} precisa ser inteiro")
+            return None
+        if valor == 0:
+            log(f"limite {nome}=0 explícito: sem limite (só faça isso de propósito)")
+            return 0
+        return int(valor) if inteiro else float(valor)
+
+    tentativas = _ler("MOTOR_MAX_TENTATIVAS", True)
+    segundos = _ler("MOTOR_TEMPO_TOTAL", False)
+    tokens = _ler("MOTOR_MAX_TOKENS", True)
+    http = _ler("MOTOR_MAX_HTTP_POR_PERGUNTA", True)
+    if problemas:
+        raise LimiteInvalido("; ".join(problemas) +
+                             " — corrija ou remova a(s) variável(is) MOTOR_MAX_TENTATIVAS / "
+                             "MOTOR_TEMPO_TOTAL / MOTOR_MAX_TOKENS / MOTOR_MAX_HTTP_POR_PERGUNTA")
+    return {"tentativas": tentativas or 0, "segundos": segundos or 0.0, "tokens": tokens or 0,
+            "http": http or 0}
+
+
+class LimiteDePergunta(RuntimeError):
+    """Estourou o número de requisições HTTP da MESMA pergunta (contador compartilhado)."""
+
+
+_CTX_PERGUNTA = contextvars.ContextVar("pergunta_do_motor", default=None)
+
+
+class Pergunta:
+    """Identificador TRANSITÓRIO de uma pergunta, com contador compartilhado de requisições.
+
+    - `id` é **sorteado** (`uuid4`), nunca derivado do texto: duas perguntas iguais têm ids
+      diferentes, e o id não permite reconstruir nem correlacionar o que foi perguntado;
+    - **não guarda o texto** da pergunta, nem em memória, nem em log, nem em disco;
+    - vive só no processo: termina quando a execução termina, nada é persistido.
+
+    O contador `http` é compartilhado por todas as `chamar_llm` abertas dentro desta pergunta,
+    incluindo as tentativas internas de cada provedor (até 3 modelos) — é isso que faz o limite
+    valer "por pergunta" e não "por chamada".
+    """
+    def __init__(self, limite_http=None):
+        self.id = uuid.uuid4().hex[:10]
+        self.http = 0
+        self.chamar_llm = 0
+        self.limite_http = int(limite_http) if limite_http is not None else None
+
+    def __repr__(self):
+        # Sem texto, sem conteúdo: só o id sorteado e os números.
+        return f"<Pergunta {self.id} http={self.http} chamar_llm={self.chamar_llm}>"
+
+
+# A pergunta corrente também vive fora do `contextvars`: um fio criado por
+# `ThreadPoolExecutor` (o caminho de consulta em paralelo) **não herda** contexto — e ali o
+# orçamento simplesmente não existia. Medido em 15/12/2026: com limite 1 e 4 fios, 300 de 300
+# rodadas deixaram passar 4 requisições. `_CORRENTE` devolve a pergunta ao fio novo e
+# `_TRAVA_PERGUNTA` torna o "checa e conta" atômico.
+_CORRENTE = {"pergunta": None}
+_TRAVA_PERGUNTA = threading.Lock()
+
+
+def abrir_pergunta(limite_http=None):
+    """Abre uma pergunta (id transitório) e a deixa corrente neste contexto."""
+    p = Pergunta(limite_http)
+    _CTX_PERGUNTA.set(p)
+    _CORRENTE["pergunta"] = p
+    _CONTA["perguntas"] += 1
+    return p
+
+
+def fechar_pergunta(pergunta=None):
+    """Fecha a pergunta corrente e devolve o objeto (só para contagem; nada é gravado)."""
+    p = pergunta if isinstance(pergunta, Pergunta) else _CTX_PERGUNTA.get()
+    _CTX_PERGUNTA.set(None)
+    if p is not None and _CORRENTE.get("pergunta") is p:
+        _CORRENTE["pergunta"] = None      # fechada: fio novo volta a ficar sem orçamento
+    return p
+
+
+def pergunta_atual():
+    return _CTX_PERGUNTA.get()
+
+
+def uma_pergunta(funcao):
+    """Decorador: uma pergunta por execução da função (usado em `responder.principal`)."""
+    @functools.wraps(funcao)
+    def envoltorio(*a, **k):
+        anterior = _CTX_PERGUNTA.get()
+        abrir_pergunta()
+        try:
+            return funcao(*a, **k)
+        finally:
+            _CTX_PERGUNTA.set(anterior)      # aninhamento seguro: restaura o que havia antes
+    return envoltorio
+
+
+def _reservar_http(rotulo=""):
+    """Reserva UMA requisição HTTP antes de enviá-la: único ponto que conta e barra.
+
+    Com uma pergunta aberta e limite configurado, a requisição que passaria do limite **não é
+    enviada** — `LimiteDePergunta` sobe antes do socket. O que já foi enviado não é cancelado:
+    este contador não cancela requisição em andamento, só impede a próxima.
+    """
+    p = _CTX_PERGUNTA.get()
+    if p is None:
+        # Fio sem contexto (ThreadPoolExecutor) NÃO herda `contextvars`. Sem este fallback o
+        # orçamento da pergunta era simplesmente ignorado nesse caminho — não é teórico: é o
+        # caminho de consulta em paralelo. Se não há pergunta aberta em lugar nenhum, nada muda.
+        p = _CORRENTE.get("pergunta")
+    if p is None:
+        contar_http()
+        return
+    limite = p.limite_http
+    if limite is None:
+        try:
+            limite = limites_do_motor()["http"]
+        except LimiteInvalido:
+            limite = 0                      # config inválida é recusada antes, em `chamar_llm`
+        p.limite_http = limite
+    with _TRAVA_PERGUNTA:                   # "checa e conta" tem que ser um passo só
+        if limite and p.http >= limite:
+            # A exceção já nasce com a marca: quem a transforma em mensagem para o dono
+            # (`mensagem_de_falha`) precisa saber que foi LIMITE — sem a marca, o texto caía no
+            # "nenhum motor agora / o IP do runner alterna", culpando o provedor por uma decisão
+            # nossa. Medido em 15/12/2026.
+            raise LimiteDePergunta(
+                f"{MARCA_LIMITE} pergunta {p.id}: {p.http}/{limite} requisição(ões) HTTP já "
+                f"enviadas nesta pergunta"
+                + (f" (próxima seria {rotulo})" if rotulo else ""))
+        p.http += 1
+        contar_http(1)
+
+
+# CONTADORES DE DIAGNÓSTICO — só contam, não limitam nada. Servem para responder "quantas
+# requisições HTTP e quantas chamadas ao motor esta execução já fez", inclusive quando a mesma
+# pergunta chama `chamar_llm` mais de uma vez (ferramentas, self-refine, `pensar_bem`).
+_CONTA = {"http": 0, "chamar_llm": 0, "perguntas": 0, "por_pergunta": {}}
+
+
+def contar_http(quantos=1):
+    """Marca uma requisição HTTP a provedor (chamada no ponto em que o socket é aberto)."""
+    _CONTA["http"] += quantos
+
+
+def zerar_conta():
+    """Zera os contadores (começo de execução/teste)."""
+    _CONTA["http"] = 0
+    _CONTA["chamar_llm"] = 0
+    _CONTA["perguntas"] = 0
+    _CONTA["por_pergunta"] = {}
+
+
+def conta_de_chamadas():
+    """Fotografia dos contadores desta execução. Diagnóstico — não é limite e não para nada."""
+    return {"http": _CONTA["http"], "chamar_llm": _CONTA["chamar_llm"],
+            "perguntas": _CONTA["perguntas"], "por_pergunta": dict(_CONTA["por_pergunta"])}
+
+
+def _erro_de_limite(motivo, remotas):
+    """Texto do erro de limite — com os contadores da execução, que são diagnóstico, não limite."""
+    motivo = str(motivo)
+    if motivo.startswith(MARCA_LIMITE):       # a exceção já vem marcada: não marcar duas vezes
+        motivo = motivo[len(MARCA_LIMITE):].strip()
+    c = conta_de_chamadas()
+    p = _CTX_PERGUNTA.get()
+    da_pergunta = (f"; pergunta {p.id}: {p.http} requisição(ões) HTTP e {p.chamar_llm} chamar_llm"
+                   if p is not None else "")
+    return (f"{MARCA_LIMITE} {motivo}; {remotas} chamada(s) remota(s) nesta chamada; "
+            f"{c['http']} requisição(ões) HTTP e {c['chamar_llm']} chamar_llm nesta execução"
+            + da_pergunta)
+
+
+def _contar_chamar_llm(pergunta=None):
+    """Conta a chamada. `pergunta` só pode ser um objeto `Pergunta` (id sorteado) — nunca texto."""
+    p = pergunta if isinstance(pergunta, Pergunta) else _CTX_PERGUNTA.get()
+    _CONTA["chamar_llm"] += 1
+    if p is not None:
+        p.chamar_llm += 1
+        _CONTA["por_pergunta"][p.id] = _CONTA["por_pergunta"].get(p.id, 0) + 1
+    return conta_de_chamadas()
+
+
+def _agora():
+    """Relógio para medir tempo decorrido — monotônico quando existe, senão `time.time`.
+
+    Existe porque alguns testes trocam `comum.time` por um relógio falso (só `sleep`/`time`);
+    o código de produção não pode assumir que `monotonic` está lá.
+    """
+    return getattr(time, "monotonic", time.time)()
+
+
+def _checar_limite(lim, inicio, remotas, espera=0.0):
+    """Devolve "" quando pode seguir, ou o motivo do teto atingido.
+
+    Olha os dois tetos que podem parar uma chamada: número de chamadas REMOTAS já feitas e o
+    relógio de parede (com `espera` = o que ainda se pretende dormir).
+    """
+    if lim["tentativas"] and remotas >= lim["tentativas"]:
+        return f"tentativas {remotas}/{lim['tentativas']}"
+    if lim["segundos"]:
+        decorrido = _agora() - inicio + max(0.0, espera)
+        if decorrido >= lim["segundos"]:
+            return f"tempo {decorrido:.0f}s/{lim['segundos']:.0f}s"
+    return ""
+
+
+def teto_de_saida():
+    """Teto de tokens por resposta que vai no corpo do pedido (MOTOR_MAX_TOKENS ou MAX_SAIDA)."""
+    teto = limites_do_motor()["tokens"]
+    return teto or MAX_SAIDA
 MAX_RODADAS_FERRAMENTA = 4
 ASSINATURA = "🤖 **Assistente Rebocl**"
 CIDADE_PADRAO = os.environ.get("CIDADE_PADRAO", "Tobias Barreto,SE")
@@ -3559,6 +3822,23 @@ def _o_que_posso_afirmar(tentativas):
 def mensagem_de_falha(erro):
     """O que o dono lê quando não há resposta. Não finge que o chat respondeu."""
     detalhe = str(erro or "janelas dos motores fechadas")
+    if detalhe.startswith(MARCA_CONFIG):
+        # Configuração inválida: dizer o que corrigir. Não cair calado para "sem limite".
+        return ("🛠️ **Não respondi: a configuração dos limites está inválida** (" +
+                detalhe[len(MARCA_CONFIG):].strip() + ").\n"
+                "Não segui sem limite por conta própria — variável mal digitada não pode virar "
+                "permissão para gastar à vontade. Nada foi inventado.\n"
+                "Corrija MOTOR_MAX_TENTATIVAS / MOTOR_TEMPO_TOTAL / MOTOR_MAX_TOKENS ou remova-as "
+                "(ausente = sem limite, que é o comportamento atual).")
+    if detalhe.startswith(MARCA_LIMITE):
+        # Limite operacional atingido: dizer o número, não vestir a falha de "janelas fechadas"
+        # e NUNCA preencher com texto inventado.
+        return ("🚦 **Não respondi: o limite operacional de tentativas ou tempo desta chamada "
+                "foi atingido** (" + detalhe[len(MARCA_LIMITE):].strip() + ").\n"
+                "Nada foi inventado e nenhuma resposta foi publicada como se viesse de um motor.\n"
+                "Esse limite conta tentativas e tempo DESTA chamada: não é orçamento, não é preço "
+                "de provedor e não limita o gasto de outras execuções. Reprocesse mais tarde ou ajuste "
+                "MOTOR_MAX_TENTATIVAS / MOTOR_TEMPO_TOTAL.")
     if detalhe.startswith(MARCA_SEM_ROTA):
         return ("🚦 **Não respondi — nenhuma rota aprovada chegou a ser chamada.**\n\n" + detalhe)
     if detalhe.startswith(MARCA_CHAMOU_SEM_RESPOSTA):
@@ -3879,6 +4159,7 @@ def modelos_gemini(chave, base="https://generativelanguage.googleapis.com"):
     try:
         req = urllib.request.Request(base.rstrip("/") + "/v1beta/models", method="GET")
         req.add_header("x-goog-api-key", chave)
+        _reservar_http("gemini-modelos")
         with urllib.request.urlopen(req, timeout=30) as r:
             dados = json.loads(r.read().decode("utf-8"))
         for item in dados.get("models") or []:
@@ -3903,7 +4184,7 @@ def _chamar_gemini(p, mensagens, system, modelo=None):
     for m in mensagens:
         papel = "model" if m["role"] == "assistant" else "user"
         conteudo.append({"role": papel, "parts": [{"text": m["content"]}]})
-    config = {"maxOutputTokens": MAX_SAIDA, "temperature": 0.7}
+    config = {"maxOutputTokens": teto_de_saida(), "temperature": 0.7}
     if "flash" in modelo.lower() or "lite" in modelo.lower():
         config["thinkingConfig"] = {"thinkingBudget": 0}
     corpo = {"systemInstruction": {"parts": [{"text": system}]}, "contents": conteudo,
@@ -3917,6 +4198,7 @@ def _chamar_gemini(p, mensagens, system, modelo=None):
                 data=json.dumps(corpo).encode("utf-8"), method="POST")
             req.add_header("Content-Type", "application/json")
             req.add_header("x-goog-api-key", p["chave"])
+            _reservar_http("gemini")
             with urllib.request.urlopen(req, timeout=p.get("timeout", 90)) as r:
                 resp = json.loads(r.read().decode("utf-8"))
             texto = "".join(parte.get("text", "")
@@ -3927,6 +4209,8 @@ def _chamar_gemini(p, mensagens, system, modelo=None):
             ultimo_erro = e
             if e.code not in (400, 404):
                 raise  # não é nome de modelo: não adianta trocar
+        except LimiteDePergunta:
+            raise                    # limite da pergunta: não tentar outro candidato
         except Exception as e:
             ultimo_erro = e
             break
@@ -3952,7 +4236,7 @@ def _chamar_openai(p, mensagens, system, modelo=None):
     corpo = {
         "model": modelo or p["modelo"],
         "messages": [{"role": "system", "content": system}] + mensagens,
-        "max_tokens": MAX_SAIDA,
+        "max_tokens": teto_de_saida(),
         "temperature": 0.7,
     }
     if p.get("id") == "pollinations":
@@ -3964,6 +4248,7 @@ def _chamar_openai(p, mensagens, system, modelo=None):
     req.add_header("Authorization", "Bearer " + p["chave"])
     # HTTP-Referer/X-Title (padrão OpenRouter) NÃO são exigidos por servidor compatível com
     # OpenAI e identificavam o projeto em TODA chamada, inclusive nas rotas sem chave. Saíram.
+    _reservar_http("openai")
     with urllib.request.urlopen(req, timeout=p.get("timeout", 90)) as r:
         resp = json.loads(r.read().decode("utf-8"))
     return resp["choices"][0]["message"]["content"].strip()
@@ -3986,6 +4271,7 @@ def _chamar_quillbot(p, mensagens, system):
                "origin": {"name": "ai-chat.chat", "url": "https://quillbot.com"}, "modelo": "quillbot"}
     payload["model"] = "quillbot"
     r = urllib.request.Request(url, headers=headers, data=json.dumps(payload).encode("utf-8"), method="POST")
+    _reservar_http("quillbot")
     bruto = urllib.request.urlopen(r, timeout=45).read().decode("utf-8", "replace")
     partes = []
     for linha in bruto.splitlines():
@@ -4019,6 +4305,8 @@ def _chamar_provedor(p, mensagens, system):
             if p.get("tipo") == "gemini":
                 return _chamar_gemini(p, mensagens, system, modelo=modelo)
             return _chamar_openai(p, mensagens, system, modelo=modelo)
+        except LimiteDePergunta:
+            raise                    # limite da pergunta: subir, não trocar de modelo
         except Exception as e:
             ultimo_erro = e
             log(f"modelo {modelo} falhou: {str(e)[:80]}")
@@ -4066,6 +4354,8 @@ def _chamar_llm7(p, mensagens, system):
     for modelo in modelos:
         try:
             return _chamar_llm7_modelo(p, mensagens, system, modelo)
+        except LimiteDePergunta:
+            raise                    # limite da pergunta: não trocar de modelo
         except Exception as e:
             ultimo_erro = e
             log(f"llm7 {modelo} falhou: {str(e)[:90]}")
@@ -4078,7 +4368,7 @@ def _chamar_llm7_modelo(p, mensagens, system, modelo):
     corpo = {
         "model": modelo,
         "messages": [{"role": "system", "content": system}] + mensagens,
-        "max_tokens": 4000,
+        "max_tokens": min(4000, teto_de_saida()),
         "temperature": 0.7,
     }
     req = urllib.request.Request(p["base"].rstrip("/") + "/chat/completions",
@@ -4086,6 +4376,7 @@ def _chamar_llm7_modelo(p, mensagens, system, modelo):
     req.add_header("Content-Type", "application/json")
     req.add_header("Authorization", "Bearer " + p["chave"])
     req.add_header("User-Agent", UA_BOT)
+    _reservar_http("llm7")
     with urllib.request.urlopen(req, timeout=150) as r:
         resp = json.loads(r.read().decode("utf-8"))
     msg = resp["choices"][0]["message"]
@@ -4805,15 +5096,34 @@ def verificar_acoes(texto, provas=None):
 
 
 def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, excluir=(),
-               preciso=False):
+               preciso=False, pergunta=None):
     """Tenta os motores na ordem, trocando automaticamente quando um falha.
 
     `preferir` coloca um motor no topo (orquestrador); `excluir` tira motores da fila.
     A NOTA do desafio de exatidão vale sempre (não só em `preciso`): motor que acerta mais
     responde primeiro, e o fraco só entra quando todos os melhores falharem. `preciso=True`
     continua existindo para marcar no log que a pergunta tem número.
+    `pergunta` recebe um `Pergunta` (ver `abrir_pergunta()`): id sorteado, sem texto, com
+    contador de requisições HTTP compartilhado entre todas as chamadas da mesma pergunta —
+    incluindo as tentativas internas de cada provedor. Texto como rótulo é ignorado.
     Devolve (texto, provedor_usado, erro_final)."""
     system = system if system is not None else ""
+    if isinstance(pergunta, Pergunta):
+        _CTX_PERGUNTA.set(pergunta)            # contador compartilhado desta pergunta
+    elif pergunta is not None:
+        # NUNCA agrupar pelo texto: identificador é sorteado, não derivado da pergunta.
+        log("rótulo textual de pergunta ignorado: use comum.abrir_pergunta() (id transitório)")
+        pergunta = None
+    _conta = _contar_chamar_llm(pergunta)      # diagnóstico: conta, não limita
+    try:
+        _lim = limites_do_motor()
+    except LimiteInvalido as e:
+        # Configuração inválida NÃO vira "sem limite": a chamada é recusada e o chat explica.
+        log(f"configuração de limites inválida; chamada recusada: {e}")
+        return None, None, f"{MARCA_CONFIG} {e}"
+    _inicio = _agora()
+    _remotas = 0            # chamadas remotas feitas nesta execução
+    _motivo_limite = ""     # se o teto estourar, para aqui e informa — sem inventar resposta
     todos = [p for p in montar_provedores() if not p.get("so_comite")]
     # SEPARAÇÃO POR APROVAÇÃO: motor com chave é rota aprovada; sem chave só com opt-in explícito.
     aprovados, sem_aprovacao = separar_rotas(todos)
@@ -4912,10 +5222,26 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
                 log("emergência: tentando os motores de nota baixa (reserva)")
                 lista = _reserva_nota + ordenados
             else:
+                _motivo_limite = _checar_limite(_lim, _inicio, _remotas, espera=15)
+                if _motivo_limite:
+                    break
+                # Contador da pergunta já estourado: dormir 15 s para depois não enviar nada
+                # seria só perda de tempo (e o dono esperando).
+                _p_agora = _CTX_PERGUNTA.get()
+                if _p_agora is not None and _p_agora.limite_http and _p_agora.http >= _p_agora.limite_http:
+                    _motivo_limite = (f"pergunta {_p_agora.id}: {_p_agora.http}/"
+                                      f"{_p_agora.limite_http} requisição(ões) HTTP já enviadas "
+                                      f"nesta pergunta")
+                    log("limite por pergunta já atingido: não vale a pena esperar 15s")
+                    break
                 log("segunda passada: aguardando 15s e tentando de novo")
                 time.sleep(15)
                 random.shuffle(lista) if len(lista) > 1 else None
         for p in lista:
+            _motivo_limite = _checar_limite(_lim, _inicio, _remotas)
+            if _motivo_limite:
+                break
+            _remotas += 1
             tentados.append(p.get("nome") or p.get("id") or "?")
             t0 = time.time()
             try:
@@ -4952,6 +5278,14 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
                         pass
                     salvar_diagnostico(diag)
                     return _limpar_pensar(texto), p["nome"], None
+            except LimiteDePergunta as e:
+                # Contador compartilhado da pergunta estourou: a requisição NEM FOI ENVIADA.
+                _motivo_limite = str(e)
+                tentativas.append({"nome": p.get("nome") or p.get("id"),
+                                   "desfecho": "limite da pergunta",
+                                   "detalhe": str(e)[:200]})
+                log(f"limite por pergunta atingido ao tentar {p.get('id')} — nada mais é enviado")
+                break
             except Exception as e:
                 ms = int((time.time() - t0) * 1000)
                 ultimo_erro = e
@@ -4975,12 +5309,26 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
         diag["provedores"] = estados
         diag["ultima_falha"] = {"quando": agora_iso, "erro": str(ultimo_erro)[:300]}
         salvar_diagnostico(diag)
+        if _motivo_limite:
+            break
+    if _motivo_limite:
+        log(f"limite operacional atingido ({_motivo_limite}): parei de chamar motor — "
+            f"{_remotas} chamada(s) remota(s) nesta chamada; "
+            f"{conta_de_chamadas()['http']} requisição(ões) HTTP nesta execução")
+        if reserva_recusa:
+            log(f"resposta de recusa de '{reserva_recusa[1]}' descartada: o teto veio antes")
+        return None, None, _erro_de_limite(_motivo_limite, _remotas)
     if reserva_recusa:
         log("todos os motores disponíveis se recusaram; devolvendo a resposta menos bloqueada")
         return _limpar_pensar(reserva_recusa[0]), reserva_recusa[1], None
     # SALVA-VIDAS: todos falharam → tenta o seletor durável "default" da llm7
     # (cota própria e separada, documentada; provado vivo em 10/10/2026 com tudo 429)
+    _motivo_limite = _checar_limite(_lim, _inicio, _remotas)
+    if _motivo_limite:
+        log(f"teto atingido antes do salva-vidas ({_motivo_limite}): nada mais é chamado")
+        return None, None, _erro_de_limite(_motivo_limite, _remotas)
     if LLM7_AUTORIZADO:
+        _remotas += 1
         try:
             _sv = {"nome": "LLM7 default (salva-vidas)", "id": "llm7-default", "tipo": "llm7",
                    "base": (os.environ.get("RELE_LLM7") or "https://api.llm7.io/v1").rstrip("/"),
@@ -4989,6 +5337,9 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
             texto = _chamar_provedor(_sv, mensagens, system)
             if texto and texto.strip():
                 return texto.strip(), "llm7-default", None
+        except LimiteDePergunta as e:
+            log(f"limite por pergunta atingido no salva-vidas: {e}")
+            return None, None, _erro_de_limite(str(e), _remotas)
         except Exception as e:
             ultimo_erro = e
     # ÚLTIMO RECURSO: motor local no próprio runner. Sem chave, sem cota, sem 429.
@@ -4997,7 +5348,14 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
     # quebrar nada — ele é reforço, não dependência.
     try:
         import motor_local as _ml
-        if _ml.disponivel():
+        # O motor local não gasta cota, mas gasta ~90 s de relógio: sob teto de tempo curto ele
+        # não é iniciado (iniciar e ser interrompido seria pior: tempo perdido sem resposta).
+        _resta = (_lim["segundos"] - (_agora() - _inicio)) if _lim["segundos"] else None
+        _cabe_local = _resta is None or _resta >= 30
+        if not _cabe_local:
+            log(f"teto de tempo: motor local não iniciado ({_resta:.0f}s restantes; ele precisa "
+                f"de ~90 s) — nada é inventado no lugar dele")
+        if _ml.disponivel() and _cabe_local:
             _pergunta = ""
             for _m in reversed(mensagens):
                 if _m.get("role") == "user":
