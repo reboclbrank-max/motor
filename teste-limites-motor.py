@@ -229,12 +229,14 @@ class Limites(unittest.TestCase):
         self.assertEqual(corpos[0]["max_tokens"], 123)
         self.assertEqual(corpos[1]["max_tokens"], C.MAX_SAIDA)         # sem env, o padrão de sempre
 
-    def test_teto_de_tokens_le_do_ambiente_e_ignora_lixo(self):
+    def test_teto_de_tokens_le_do_ambiente_e_recusa_lixo(self):
+        """Ausente = padrão de hoje; valor válido = o valor; lixo = erro claro (não vira padrão)."""
         self.assertEqual(C.teto_de_saida(), C.MAX_SAIDA)
         os.environ["MOTOR_MAX_TOKENS"] = "250"
         self.assertEqual(C.teto_de_saida(), 250)
         os.environ["MOTOR_MAX_TOKENS"] = "muito"
-        self.assertEqual(C.teto_de_saida(), C.MAX_SAIDA)
+        with self.assertRaises(C.LimiteInvalido):
+            C.teto_de_saida()
 
     # ---------------------------------------------------------------- G
     def test_teto_estourado_informa_a_falha_sem_inventar(self):
@@ -245,7 +247,9 @@ class Limites(unittest.TestCase):
         self.assertIsNone(texto)                 # nada inventado
         self.assertIsNone(motor)                 # nenhum motor creditado
         mensagem = C.mensagem_de_falha(erro)
-        self.assertIn("teto de custo", mensagem)
+        self.assertIn("limite operacional de tentativas ou tempo", mensagem)
+        self.assertIn("não é orçamento", mensagem)
+        self.assertNotIn("teto de custo", mensagem)
         self.assertIn("Nada foi inventado", mensagem)
         self.assertTrue(mensagem.startswith("🚦"))
 
@@ -299,6 +303,90 @@ class Limites(unittest.TestCase):
         self.assertIsNone(texto)
         self.assertEqual(len(amb.chamadas), 2, amb.chamadas)
         self.assertTrue(str(erro).startswith(C.MARCA_LIMITE), erro)
+
+    # ---------------------------------------------------------------- K — revisão de 15/12
+    def test_configuracao_invalida_recusa_em_vez_de_virar_ilimitada(self):
+        """`MOTOR_MAX_TENTATIVAS=dez` não pode virar "sem limite" calado."""
+        os.environ["MOTOR_MAX_TENTATIVAS"] = "dez"
+        provedores = [_provedor(f"p{i}") for i in range(4)]
+        with Ambiente(provedores, _resposta()) as amb:
+            texto, motor, erro = C.chamar_llm([{"role": "user", "content": "oi"}])
+        self.assertIsNone(texto)                    # nada inventado
+        self.assertIsNone(motor)
+        self.assertEqual(amb.chamadas, [])          # NENHUM provedor foi chamado
+        self.assertTrue(str(erro).startswith(C.MARCA_CONFIG), erro)
+        self.assertIn("MOTOR_MAX_TENTATIVAS", erro)
+        mensagem = C.mensagem_de_falha(erro)
+        self.assertIn("configuração dos limites está inválida", mensagem)
+        self.assertIn("Não segui sem limite", mensagem)
+
+    def test_valores_invalidos_sao_recusados_um_a_um(self):
+        for ambiente, esperado in [
+            ({"MOTOR_MAX_TENTATIVAS": "dez"}, "não é número"),
+            ({"MOTOR_MAX_TENTATIVAS": "-1"}, "negativo"),
+            ({"MOTOR_MAX_TENTATIVAS": "2.5"}, "inteiro"),
+            ({"MOTOR_MAX_TOKENS": ""}, None),                      # vazio = ausente = sem limite
+            ({"MOTOR_TEMPO_TOTAL": "nan"}, "finito"),
+            ({"MOTOR_TEMPO_TOTAL": "inf"}, "finito"),
+        ]:
+            with self.subTest(ambiente=ambiente):
+                if esperado is None:
+                    self.assertEqual(C.limites_do_motor(ambiente)["tokens"], 0)
+                else:
+                    with self.assertRaises(C.LimiteInvalido) as ctx:
+                        C.limites_do_motor(ambiente)
+                    self.assertIn(esperado, str(ctx.exception))
+
+    def test_ausente_continua_sem_limite_e_zero_explicito_avisa(self):
+        """Sem variável, tudo igual a hoje. Zero explícito é "sem limite", mas dito no log."""
+        self.assertEqual(C.limites_do_motor({}), {"tentativas": 0, "segundos": 0.0, "tokens": 0})
+        self.assertEqual(C.limites_do_motor({"MOTOR_MAX_TENTATIVAS": "0"})["tentativas"], 0)
+        self.assertEqual(C.limites_do_motor({"MOTOR_TEMPO_TOTAL": "90.5"})["segundos"], 90.5)
+        self.assertEqual(C.limites_do_motor({"MOTOR_MAX_TOKENS": " 300 "})["tokens"], 300)
+
+    def test_limite_de_tempo_nao_interrompe_requisicao_em_andamento(self):
+        """O tempo impede NOVAS tentativas; não aborta a requisição que já saiu."""
+        os.environ["MOTOR_TEMPO_TOTAL"] = "0.05"
+        provedores = [_provedor("p1")]
+
+        def lenta_que_responde(p, m, s):
+            time.sleep(0.25)                     # já está em andamento
+            return "resposta que chegou depois do limite"
+
+        inicio = time.monotonic()
+        with Ambiente(provedores, lenta_que_responde, sem_dormir=False):
+            texto, motor, erro = C.chamar_llm([{"role": "user", "content": "oi"}])
+        gasto = time.monotonic() - inicio
+        self.assertGreater(gasto, 0.20, "a requisição em andamento não foi cortada")
+        self.assertEqual(texto, "resposta que chegou depois do limite")
+        self.assertIsNone(erro)                  # a resposta que chegou é usada: não se descarta
+
+    def test_contadores_contam_http_e_chamar_llm_por_pergunta(self):
+        """Contadores de diagnóstico: contam requisição e chamada repetida — não limitam nada."""
+        import json as _json
+        original = urllib.request.urlopen
+        class Resposta:
+            def __enter__(self_inner):
+                return self_inner
+            def __exit__(self_inner, *a):
+                return False
+            def read(self_inner):
+                return b'{"choices":[{"message":{"content":"ok"}}]}'
+        C.zerar_conta()
+        urllib.request.urlopen = lambda req, *a, **k: Resposta()
+        try:
+            C._chamar_openai(_provedor("p1"), [{"role": "user", "content": "oi"}], "s")
+            C._chamar_openai(_provedor("p1"), [{"role": "user", "content": "oi"}], "s")
+        finally:
+            urllib.request.urlopen = original
+        self.assertEqual(C.conta_de_chamadas()["http"], 2)
+        with Ambiente([_provedor("p1")], _falha):
+            C.chamar_llm([{"role": "user", "content": "oi"}], pergunta="qual a capital?")
+            C.chamar_llm([{"role": "user", "content": "oi"}], pergunta="qual a capital?")
+        conta = C.conta_de_chamadas()
+        self.assertEqual(conta["chamar_llm"], 2)
+        self.assertEqual(conta["por_pergunta"]["qual a capital?"], 2)
+        self.assertEqual(set(conta), {"http", "chamar_llm", "por_pergunta"})
 
 
 if __name__ == "__main__":
