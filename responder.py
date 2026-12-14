@@ -945,6 +945,7 @@ def responder_autonomia(numero,texto,marca):
         if len(nova)!=len(fila):C.fila_respostas_salvar(nova)
         return 0
 
+@C.uma_pergunta
 def principal():
     import trabalhos
     dados = do_evento()

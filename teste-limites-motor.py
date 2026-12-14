@@ -15,6 +15,7 @@ O que este arquivo cobra (pedido de 15/12/2026):
 Nada aqui chama provedor, abre socket ou toca credencial: `_chamar_provedor` é substituído.
 """
 import importlib.util
+import json
 import os
 import sys
 import time
@@ -27,11 +28,11 @@ sys.path.insert(0, AQUI)
 import comum as C          # noqa: E402
 
 
-def _provedor(ident, nome=None, modelo="m"):
+def _provedor(ident, nome=None, modelo="m", modelos=None):
     """Provedor fictício com chave de código — aprovado pela política, sem rede."""
     return {"id": ident, "nome": nome or f"Fictício {ident}", "tipo": "openai",
             "base": "https://exemplo.invalido/v1", "chave": "chave-ficticia",
-            "modelos": [modelo], "modelo": modelo, "origem": "codigo", "timeout": 5}
+            "modelos": list(modelos or [modelo]), "modelo": modelo, "origem": "codigo", "timeout": 5}
 
 
 class Ambiente:
@@ -43,6 +44,7 @@ class Ambiente:
         self.sem_dormir_flag = sem_dormir
         self.chamadas = []
         self.esperas = []
+        self.diagnosticos = []
         self._original = {}
 
     def __enter__(self):
@@ -55,15 +57,16 @@ class Ambiente:
 
         trocas = {
             "montar_provedores": C_montar,
-            "_chamar_provedor": _falso_chamar,
             "ler_diagnostico": lambda: {},
-            "salvar_diagnostico": lambda d: True,
+            "salvar_diagnostico": lambda d: self.diagnosticos.append(d) or True,
             "marcar_uso": lambda d, p: None,
             "_ranking_exatidao": lambda: {},
             "ordenar_por_exatidao": lambda ps: list(ps),
             "ordenar_rota_segura": lambda ps, onde="": list(ps),
             "LLM7_AUTORIZADO": False,
         }
+        if self.limite_provedor is not None:      # None = deixa o laço real de modelos rodar
+            trocas["_chamar_provedor"] = _falso_chamar
         for nome, valor in trocas.items():
             self._original[nome] = getattr(C, nome)
             setattr(C, nome, valor)
@@ -99,6 +102,46 @@ class Ambiente:
         return False
 
 
+class _Resposta:
+    def __init__(self, texto="resposta via HTTP fictício"):
+        self._corpo = json.dumps({"choices": [{"message": {"content": texto}}]}).encode("utf-8")
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+    def read(self):
+        return self._corpo
+
+
+class MundoHTTP(Ambiente):
+    """Provedores reais do código (laço de 3 modelos inclusive); só o socket é falso.
+
+    É aqui que o contador por pergunta é exercitado de verdade: cada tentativa de modelo passa
+    por `_reservar_http` antes de "enviar".
+    """
+
+    def __init__(self, provedores, resposta=None):
+        super().__init__(provedores, None)
+        self._saida = resposta or (lambda req, n: (_ for _ in ()).throw(
+            urllib.error.URLError("HTTP 503 fictício")))
+        self.enviadas = []
+
+    def __enter__(self):
+        super().__enter__()
+        self._origem = urllib.request.urlopen
+
+        def urlopen_falso(req, *a, **k):
+            self.enviadas.append(getattr(req, "full_url", "?"))
+            return self._saida(req, len(self.enviadas))
+
+        urllib.request.urlopen = urlopen_falso
+        return self
+
+    def __exit__(self, *exc):
+        urllib.request.urlopen = self._origem
+        return super().__exit__(*exc)
+
+
 def _resposta(texto="resposta válida do motor fictício"):
     return lambda p, m, s: texto
 
@@ -122,7 +165,8 @@ def _lenta(p, m, s):
 
 class Limites(unittest.TestCase):
     def setUp(self):
-        for chave in ("MOTOR_MAX_TENTATIVAS", "MOTOR_TEMPO_TOTAL", "MOTOR_MAX_TOKENS"):
+        for chave in ("MOTOR_MAX_TENTATIVAS", "MOTOR_TEMPO_TOTAL", "MOTOR_MAX_TOKENS",
+                      "MOTOR_MAX_HTTP_POR_PERGUNTA"):
             os.environ.pop(chave, None)
 
     def tearDown(self):
@@ -339,7 +383,8 @@ class Limites(unittest.TestCase):
 
     def test_ausente_continua_sem_limite_e_zero_explicito_avisa(self):
         """Sem variável, tudo igual a hoje. Zero explícito é "sem limite", mas dito no log."""
-        self.assertEqual(C.limites_do_motor({}), {"tentativas": 0, "segundos": 0.0, "tokens": 0})
+        self.assertEqual(C.limites_do_motor({}),
+                         {"tentativas": 0, "segundos": 0.0, "tokens": 0, "http": 0})
         self.assertEqual(C.limites_do_motor({"MOTOR_MAX_TENTATIVAS": "0"})["tentativas"], 0)
         self.assertEqual(C.limites_do_motor({"MOTOR_TEMPO_TOTAL": "90.5"})["segundos"], 90.5)
         self.assertEqual(C.limites_do_motor({"MOTOR_MAX_TOKENS": " 300 "})["tokens"], 300)
@@ -361,32 +406,181 @@ class Limites(unittest.TestCase):
         self.assertEqual(texto, "resposta que chegou depois do limite")
         self.assertIsNone(erro)                  # a resposta que chegou é usada: não se descarta
 
-    def test_contadores_contam_http_e_chamar_llm_por_pergunta(self):
-        """Contadores de diagnóstico: contam requisição e chamada repetida — não limitam nada."""
-        import json as _json
-        original = urllib.request.urlopen
-        class Resposta:
-            def __enter__(self_inner):
-                return self_inner
-            def __exit__(self_inner, *a):
-                return False
-            def read(self_inner):
-                return b'{"choices":[{"message":{"content":"ok"}}]}'
+    def test_contadores_contam_http_e_chamar_llm(self):
+        """Contadores de diagnóstico: contam requisição HTTP e chamadas. Não limitam nada."""
         C.zerar_conta()
-        urllib.request.urlopen = lambda req, *a, **k: Resposta()
-        try:
-            C._chamar_openai(_provedor("p1"), [{"role": "user", "content": "oi"}], "s")
-            C._chamar_openai(_provedor("p1"), [{"role": "user", "content": "oi"}], "s")
-        finally:
-            urllib.request.urlopen = original
-        self.assertEqual(C.conta_de_chamadas()["http"], 2)
-        with Ambiente([_provedor("p1")], _falha):
-            C.chamar_llm([{"role": "user", "content": "oi"}], pergunta="qual a capital?")
-            C.chamar_llm([{"role": "user", "content": "oi"}], pergunta="qual a capital?")
+        with MundoHTTP([_provedor("p1")]) as mundo:
+            C.chamar_llm([{"role": "user", "content": "oi"}])
+        # sem limite: 1 modelo, duas passadas => 2 requisições, 1 chamar_llm
+        self.assertEqual(len(mundo.enviadas), 2)
         conta = C.conta_de_chamadas()
-        self.assertEqual(conta["chamar_llm"], 2)
-        self.assertEqual(conta["por_pergunta"]["qual a capital?"], 2)
-        self.assertEqual(set(conta), {"http", "chamar_llm", "por_pergunta"})
+        self.assertEqual(conta["http"], 2)
+        self.assertEqual(conta["chamar_llm"], 1)
+        self.assertEqual(set(conta), {"http", "chamar_llm", "perguntas", "por_pergunta"})
+
+    # ---------------------------------------------------------------- L — limite POR PERGUNTA
+    def test_limite_por_pergunta_vale_entre_chamadas_repetidas(self):
+        """O contador é da PERGUNTA: a segunda `chamar_llm` continua de onde a primeira parou."""
+        os.environ["MOTOR_MAX_HTTP_POR_PERGUNTA"] = "6"
+        provedores = [_provedor("p1", modelos=["m1", "m2", "m3"]),
+                      _provedor("p2", modelos=["m1", "m2", "m3"])]
+        C.zerar_conta()
+        pergunta = C.abrir_pergunta()
+        try:
+            with MundoHTTP(provedores) as mundo:
+                _t1, _m1, e1 = C.chamar_llm([{"role": "user", "content": "primeira"}])
+                enviadas_da_1 = len(mundo.enviadas)
+                _t2, _m2, e2 = C.chamar_llm([{"role": "user", "content": "segunda"}])
+                enviadas_da_2 = len(mundo.enviadas) - enviadas_da_1
+        finally:
+            C.fechar_pergunta(pergunta)
+        self.assertEqual(enviadas_da_1, 6, "3 modelos x 2 provedores, e o 7º pedido já é barrado")
+        self.assertEqual(enviadas_da_2, 0, "a pergunta já gastou o orçamento: nada é enviado")
+        self.assertTrue(str(e1).startswith(C.MARCA_LIMITE), e1)
+        self.assertTrue(str(e2).startswith(C.MARCA_LIMITE), e2)
+        self.assertIn(f"pergunta {pergunta.id}", e2)
+        self.assertIn("6/6", e2)
+        self.assertEqual(pergunta.http, 6)
+        self.assertEqual(C.conta_de_chamadas()["por_pergunta"][pergunta.id], 2)
+
+    def test_tentativas_internas_do_provedor_consomem_o_orcamento(self):
+        """1 provedor com 3 modelos pode gastar 3 requisições — e para no meio quando estoura."""
+        os.environ["MOTOR_MAX_HTTP_POR_PERGUNTA"] = "2"
+        provedores = [_provedor("p1", modelos=["m1", "m2", "m3"])]
+        pergunta = C.abrir_pergunta()
+        try:
+            with MundoHTTP(provedores) as mundo:
+                texto, _motor, erro = C.chamar_llm([{"role": "user", "content": "oi"}])
+        finally:
+            C.fechar_pergunta(pergunta)
+        self.assertIsNone(texto)
+        self.assertEqual(len(mundo.enviadas), 2, mundo.enviadas)
+        self.assertTrue(str(erro).startswith(C.MARCA_LIMITE), erro)
+        self.assertIn("2/2", erro)
+
+    def test_timeout_consome_orcamento_e_nao_zera_a_conta(self):
+        """Timeout conta como requisição enviada: a próxima pergunta já começa gasta."""
+        os.environ["MOTOR_MAX_HTTP_POR_PERGUNTA"] = "3"
+        provedores = [_provedor("p1", modelos=["m1", "m2", "m3"],)]
+        def estoura(req, n):
+            raise TimeoutError("tempo esgotado (fictício)")
+        pergunta = C.abrir_pergunta()
+        try:
+            with MundoHTTP(provedores, estoura) as mundo:
+                _t1, _m1, e1 = C.chamar_llm([{"role": "user", "content": "oi"}])
+                depois_da_1 = len(mundo.enviadas)
+                _t2, _m2, e2 = C.chamar_llm([{"role": "user", "content": "oi de novo"}])
+                depois_da_2 = len(mundo.enviadas)
+        finally:
+            C.fechar_pergunta(pergunta)
+        self.assertEqual(depois_da_1, 3)          # três timeouts, um por modelo
+        self.assertEqual(depois_da_2, 3)          # nada novo: orçamento já gasto
+        self.assertIn("3/3", str(e2))
+        self.assertTrue(str(e1).startswith(C.MARCA_LIMITE))
+
+    def test_sem_pergunta_aberta_o_comportamento_de_hoje_continua(self):
+        os.environ.pop("MOTOR_MAX_HTTP_POR_PERGUNTA", None)
+        provedores = [_provedor("p1", modelos=["m1", "m2", "m3"])]
+        with MundoHTTP(provedores) as mundo:
+            C.chamar_llm([{"role": "user", "content": "oi"}])
+            C.chamar_llm([{"role": "user", "content": "oi"}])
+        # sem pergunta aberta não há barreira: 2 chamadas x 2 passadas x 3 modelos = 12
+        self.assertEqual(len(mundo.enviadas), 12)
+
+    def test_id_da_pergunta_e_transitorio_e_nao_guarda_texto(self):
+        """O agrupamento usa id sorteado; o texto da pergunta não aparece em lugar nenhum."""
+        p1 = C.abrir_pergunta()
+        id1 = p1.id
+        C.fechar_pergunta(p1)
+        p2 = C.abrir_pergunta()
+        id2 = p2.id
+        C.fechar_pergunta(p2)
+        self.assertNotEqual(id1, id2)                      # não é hash do texto
+        self.assertRegex(id1, r"^[0-9a-f]{10}$")
+        self.assertRegex(repr(p1), r"^<Pergunta [0-9a-f]{10} http=0 chamar_llm=0>$")
+
+        segredo = "meu documento é 123.456.789-00 e moro na rua Tal"
+        C.zerar_conta()
+        with MundoHTTP([_provedor("p1", modelos=["m1"])]):
+            # texto como rótulo é IGNORADO: nada de agrupar pelo conteúdo
+            C.chamar_llm([{"role": "user", "content": segredo}], pergunta=segredo)
+        conta = C.conta_de_chamadas()
+        serializado = json.dumps(conta, ensure_ascii=False)
+        self.assertNotIn("documento", serializado)
+        self.assertNotIn("rua Tal", serializado)
+        self.assertEqual(conta["por_pergunta"], {})
+        self.assertEqual(conta["perguntas"], 0)
+
+    def test_configuracao_invalida_do_limite_por_pergunta_recusa(self):
+        os.environ["MOTOR_MAX_HTTP_POR_PERGUNTA"] = "-2"
+        pergunta = C.abrir_pergunta()
+        try:
+            with MundoHTTP([_provedor("p1")]) as mundo:
+                texto, _motor, erro = C.chamar_llm([{"role": "user", "content": "oi"}])
+        finally:
+            C.fechar_pergunta(pergunta)
+        self.assertIsNone(texto)
+        self.assertEqual(len(mundo.enviadas), 0)           # nem chega a enviar
+        self.assertTrue(str(erro).startswith(C.MARCA_CONFIG), erro)
+        self.assertIn("MOTOR_MAX_HTTP_POR_PERGUNTA", erro)
+
+    def test_decorador_fecha_a_pergunta_mesmo_com_erro(self):
+        @C.uma_pergunta
+        def explode():
+            self.assertIsNotNone(C.pergunta_atual())
+            raise ValueError("falha fictícia")
+
+        with self.assertRaises(ValueError):
+            explode()
+        self.assertIsNone(C.pergunta_atual())              # nada vaza para a próxima mensagem
+
+    def test_pergunta_passada_na_mao_tambem_compartilha_o_orcamento(self):
+        """`chamar_llm(pergunta=<Pergunta>)` usa o MESMO contador entre chamadas."""
+        os.environ["MOTOR_MAX_HTTP_POR_PERGUNTA"] = "3"
+        provedores = [_provedor("p1", modelos=["m1", "m2", "m3"])]
+        pergunta = C.abrir_pergunta()
+        try:
+            with MundoHTTP(provedores) as mundo:
+                C.chamar_llm([{"role": "user", "content": "a"}], pergunta=pergunta)
+                primeira = len(mundo.enviadas)
+                C.chamar_llm([{"role": "user", "content": "b"}], pergunta=pergunta)
+                segunda = len(mundo.enviadas) - primeira
+        finally:
+            C.fechar_pergunta(pergunta)
+        self.assertEqual(primeira, 3)
+        self.assertEqual(segunda, 0, "o orçamento é da pergunta, não da chamada")
+        self.assertEqual(pergunta.http, 3)
+        self.assertEqual(C.pergunta_atual(), None)     # fechar não deixa contexto pendurado
+
+    def test_limite_da_pergunta_nao_marca_o_provedor_como_falho(self):
+        """Requisição barrada pelo contador NÃO foi enviada: não é falha do provedor."""
+        os.environ["MOTOR_MAX_HTTP_POR_PERGUNTA"] = "2"
+        provedores = [_provedor("p1", modelos=["m1", "m2", "m3"])]
+        pergunta = C.abrir_pergunta()
+        try:
+            with MundoHTTP(provedores) as mundo:
+                C.chamar_llm([{"role": "user", "content": "oi"}])
+        finally:
+            C.fechar_pergunta(pergunta)
+        self.assertEqual(len(mundo.enviadas), 2)
+        falhas = [(nome, est) for d in mundo.diagnosticos
+                  for nome, est in (d.get("provedores") or {}).items()
+                  if est.get("ok") is False]
+        self.assertEqual(falhas, [], "o limite por pergunta não pode sujar o quadro do provedor")
+
+    def test_orcamento_esgotado_nao_espera_15s_na_segunda_passada(self):
+        """Com o orçamento da pergunta já gasto, dormir 15 s só faria o dono esperar à toa."""
+        os.environ["MOTOR_MAX_HTTP_POR_PERGUNTA"] = "3"
+        provedores = [_provedor("p1", modelos=["m1", "m2", "m3"])]
+        pergunta = C.abrir_pergunta()
+        try:
+            with MundoHTTP(provedores) as mundo:
+                C.chamar_llm([{"role": "user", "content": "primeira"}])
+                C.chamar_llm([{"role": "user", "content": "segunda"}])
+        finally:
+            C.fechar_pergunta(pergunta)
+        self.assertEqual(len(mundo.enviadas), 3)
+        self.assertEqual(mundo.esperas, [], "não dormiu 15 s para depois não enviar nada")
 
 
 if __name__ == "__main__":

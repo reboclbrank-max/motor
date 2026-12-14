@@ -8,7 +8,9 @@ troca automática (Gemini, Groq, OpenRouter grátis, Pollinations sem chave,
 HuggingFace, Cerebras, Mistral e um motor personalizado).
 """
 import base64
+import contextvars
 import difflib
+import functools
 import hashlib
 import http.client
 import html as _html
@@ -20,6 +22,7 @@ import re
 import socket
 import time
 import unicodedata
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -133,7 +136,7 @@ MAX_SAIDA = 6000
 # saída por resposta que vai no corpo do pedido.
 MARCA_LIMITE = "LIMITE:"
 MARCA_CONFIG = "CONFIG:"
-LIMITES_PADRAO = {"tentativas": 0, "segundos": 0.0, "tokens": 0}
+LIMITES_PADRAO = {"tentativas": 0, "segundos": 0.0, "tokens": 0, "http": 0}
 
 
 class LimiteInvalido(Exception):
@@ -186,17 +189,107 @@ def limites_do_motor(ambiente=None):
     tentativas = _ler("MOTOR_MAX_TENTATIVAS", True)
     segundos = _ler("MOTOR_TEMPO_TOTAL", False)
     tokens = _ler("MOTOR_MAX_TOKENS", True)
+    http = _ler("MOTOR_MAX_HTTP_POR_PERGUNTA", True)
     if problemas:
         raise LimiteInvalido("; ".join(problemas) +
                              " — corrija ou remova a(s) variável(is) MOTOR_MAX_TENTATIVAS / "
-                             "MOTOR_TEMPO_TOTAL / MOTOR_MAX_TOKENS")
-    return {"tentativas": tentativas or 0, "segundos": segundos or 0.0, "tokens": tokens or 0}
+                             "MOTOR_TEMPO_TOTAL / MOTOR_MAX_TOKENS / MOTOR_MAX_HTTP_POR_PERGUNTA")
+    return {"tentativas": tentativas or 0, "segundos": segundos or 0.0, "tokens": tokens or 0,
+            "http": http or 0}
+
+
+class LimiteDePergunta(RuntimeError):
+    """Estourou o número de requisições HTTP da MESMA pergunta (contador compartilhado)."""
+
+
+_CTX_PERGUNTA = contextvars.ContextVar("pergunta_do_motor", default=None)
+
+
+class Pergunta:
+    """Identificador TRANSITÓRIO de uma pergunta, com contador compartilhado de requisições.
+
+    - `id` é **sorteado** (`uuid4`), nunca derivado do texto: duas perguntas iguais têm ids
+      diferentes, e o id não permite reconstruir nem correlacionar o que foi perguntado;
+    - **não guarda o texto** da pergunta, nem em memória, nem em log, nem em disco;
+    - vive só no processo: termina quando a execução termina, nada é persistido.
+
+    O contador `http` é compartilhado por todas as `chamar_llm` abertas dentro desta pergunta,
+    incluindo as tentativas internas de cada provedor (até 3 modelos) — é isso que faz o limite
+    valer "por pergunta" e não "por chamada".
+    """
+    def __init__(self, limite_http=None):
+        self.id = uuid.uuid4().hex[:10]
+        self.http = 0
+        self.chamar_llm = 0
+        self.limite_http = int(limite_http) if limite_http is not None else None
+
+    def __repr__(self):
+        # Sem texto, sem conteúdo: só o id sorteado e os números.
+        return f"<Pergunta {self.id} http={self.http} chamar_llm={self.chamar_llm}>"
+
+
+def abrir_pergunta(limite_http=None):
+    """Abre uma pergunta (id transitório) e a deixa corrente neste contexto."""
+    p = Pergunta(limite_http)
+    _CTX_PERGUNTA.set(p)
+    _CONTA["perguntas"] += 1
+    return p
+
+
+def fechar_pergunta(pergunta=None):
+    """Fecha a pergunta corrente e devolve o objeto (só para contagem; nada é gravado)."""
+    p = pergunta if isinstance(pergunta, Pergunta) else _CTX_PERGUNTA.get()
+    _CTX_PERGUNTA.set(None)
+    return p
+
+
+def pergunta_atual():
+    return _CTX_PERGUNTA.get()
+
+
+def uma_pergunta(funcao):
+    """Decorador: uma pergunta por execução da função (usado em `responder.principal`)."""
+    @functools.wraps(funcao)
+    def envoltorio(*a, **k):
+        anterior = _CTX_PERGUNTA.get()
+        abrir_pergunta()
+        try:
+            return funcao(*a, **k)
+        finally:
+            _CTX_PERGUNTA.set(anterior)      # aninhamento seguro: restaura o que havia antes
+    return envoltorio
+
+
+def _reservar_http(rotulo=""):
+    """Reserva UMA requisição HTTP antes de enviá-la: único ponto que conta e barra.
+
+    Com uma pergunta aberta e limite configurado, a requisição que passaria do limite **não é
+    enviada** — `LimiteDePergunta` sobe antes do socket. O que já foi enviado não é cancelado:
+    este contador não cancela requisição em andamento, só impede a próxima.
+    """
+    p = _CTX_PERGUNTA.get()
+    if p is None:
+        contar_http()
+        return
+    limite = p.limite_http
+    if limite is None:
+        try:
+            limite = limites_do_motor()["http"]
+        except LimiteInvalido:
+            limite = 0                      # config inválida é recusada antes, em `chamar_llm`
+        p.limite_http = limite
+    if limite and p.http >= limite:
+        raise LimiteDePergunta(
+            f"pergunta {p.id}: {p.http}/{limite} requisição(ões) HTTP já enviadas nesta pergunta"
+            + (f" (próxima seria {rotulo})" if rotulo else ""))
+    p.http += 1
+    contar_http(1)
 
 
 # CONTADORES DE DIAGNÓSTICO — só contam, não limitam nada. Servem para responder "quantas
 # requisições HTTP e quantas chamadas ao motor esta execução já fez", inclusive quando a mesma
 # pergunta chama `chamar_llm` mais de uma vez (ferramentas, self-refine, `pensar_bem`).
-_CONTA = {"http": 0, "chamar_llm": 0, "por_pergunta": {}}
+_CONTA = {"http": 0, "chamar_llm": 0, "perguntas": 0, "por_pergunta": {}}
 
 
 def contar_http(quantos=1):
@@ -208,27 +301,34 @@ def zerar_conta():
     """Zera os contadores (começo de execução/teste)."""
     _CONTA["http"] = 0
     _CONTA["chamar_llm"] = 0
+    _CONTA["perguntas"] = 0
     _CONTA["por_pergunta"] = {}
 
 
 def conta_de_chamadas():
     """Fotografia dos contadores desta execução. Diagnóstico — não é limite e não para nada."""
     return {"http": _CONTA["http"], "chamar_llm": _CONTA["chamar_llm"],
-            "por_pergunta": dict(_CONTA["por_pergunta"])}
+            "perguntas": _CONTA["perguntas"], "por_pergunta": dict(_CONTA["por_pergunta"])}
 
 
 def _erro_de_limite(motivo, remotas):
     """Texto do erro de limite — com os contadores da execução, que são diagnóstico, não limite."""
     c = conta_de_chamadas()
+    p = _CTX_PERGUNTA.get()
+    da_pergunta = (f"; pergunta {p.id}: {p.http} requisição(ões) HTTP e {p.chamar_llm} chamar_llm"
+                   if p is not None else "")
     return (f"{MARCA_LIMITE} {motivo}; {remotas} chamada(s) remota(s) nesta chamada; "
-            f"{c['http']} requisição(ões) HTTP e {c['chamar_llm']} chamar_llm nesta execução")
+            f"{c['http']} requisição(ões) HTTP e {c['chamar_llm']} chamar_llm nesta execução"
+            + da_pergunta)
 
 
 def _contar_chamar_llm(pergunta=None):
+    """Conta a chamada. `pergunta` só pode ser um objeto `Pergunta` (id sorteado) — nunca texto."""
+    p = pergunta if isinstance(pergunta, Pergunta) else _CTX_PERGUNTA.get()
     _CONTA["chamar_llm"] += 1
-    if pergunta:
-        rotulo = str(pergunta)[:60]
-        _CONTA["por_pergunta"][rotulo] = _CONTA["por_pergunta"].get(rotulo, 0) + 1
+    if p is not None:
+        p.chamar_llm += 1
+        _CONTA["por_pergunta"][p.id] = _CONTA["por_pergunta"].get(p.id, 0) + 1
     return conta_de_chamadas()
 
 
@@ -4032,7 +4132,7 @@ def modelos_gemini(chave, base="https://generativelanguage.googleapis.com"):
     try:
         req = urllib.request.Request(base.rstrip("/") + "/v1beta/models", method="GET")
         req.add_header("x-goog-api-key", chave)
-        contar_http()
+        _reservar_http("gemini-modelos")
         with urllib.request.urlopen(req, timeout=30) as r:
             dados = json.loads(r.read().decode("utf-8"))
         for item in dados.get("models") or []:
@@ -4071,7 +4171,7 @@ def _chamar_gemini(p, mensagens, system, modelo=None):
                 data=json.dumps(corpo).encode("utf-8"), method="POST")
             req.add_header("Content-Type", "application/json")
             req.add_header("x-goog-api-key", p["chave"])
-            contar_http()
+            _reservar_http("gemini")
             with urllib.request.urlopen(req, timeout=p.get("timeout", 90)) as r:
                 resp = json.loads(r.read().decode("utf-8"))
             texto = "".join(parte.get("text", "")
@@ -4082,6 +4182,8 @@ def _chamar_gemini(p, mensagens, system, modelo=None):
             ultimo_erro = e
             if e.code not in (400, 404):
                 raise  # não é nome de modelo: não adianta trocar
+        except LimiteDePergunta:
+            raise                    # limite da pergunta: não tentar outro candidato
         except Exception as e:
             ultimo_erro = e
             break
@@ -4119,7 +4221,7 @@ def _chamar_openai(p, mensagens, system, modelo=None):
     req.add_header("Authorization", "Bearer " + p["chave"])
     # HTTP-Referer/X-Title (padrão OpenRouter) NÃO são exigidos por servidor compatível com
     # OpenAI e identificavam o projeto em TODA chamada, inclusive nas rotas sem chave. Saíram.
-    contar_http()
+    _reservar_http("openai")
     with urllib.request.urlopen(req, timeout=p.get("timeout", 90)) as r:
         resp = json.loads(r.read().decode("utf-8"))
     return resp["choices"][0]["message"]["content"].strip()
@@ -4142,7 +4244,7 @@ def _chamar_quillbot(p, mensagens, system):
                "origin": {"name": "ai-chat.chat", "url": "https://quillbot.com"}, "modelo": "quillbot"}
     payload["model"] = "quillbot"
     r = urllib.request.Request(url, headers=headers, data=json.dumps(payload).encode("utf-8"), method="POST")
-    contar_http()
+    _reservar_http("quillbot")
     bruto = urllib.request.urlopen(r, timeout=45).read().decode("utf-8", "replace")
     partes = []
     for linha in bruto.splitlines():
@@ -4176,6 +4278,8 @@ def _chamar_provedor(p, mensagens, system):
             if p.get("tipo") == "gemini":
                 return _chamar_gemini(p, mensagens, system, modelo=modelo)
             return _chamar_openai(p, mensagens, system, modelo=modelo)
+        except LimiteDePergunta:
+            raise                    # limite da pergunta: subir, não trocar de modelo
         except Exception as e:
             ultimo_erro = e
             log(f"modelo {modelo} falhou: {str(e)[:80]}")
@@ -4223,6 +4327,8 @@ def _chamar_llm7(p, mensagens, system):
     for modelo in modelos:
         try:
             return _chamar_llm7_modelo(p, mensagens, system, modelo)
+        except LimiteDePergunta:
+            raise                    # limite da pergunta: não trocar de modelo
         except Exception as e:
             ultimo_erro = e
             log(f"llm7 {modelo} falhou: {str(e)[:90]}")
@@ -4243,7 +4349,7 @@ def _chamar_llm7_modelo(p, mensagens, system, modelo):
     req.add_header("Content-Type", "application/json")
     req.add_header("Authorization", "Bearer " + p["chave"])
     req.add_header("User-Agent", UA_BOT)
-    contar_http()
+    _reservar_http("llm7")
     with urllib.request.urlopen(req, timeout=150) as r:
         resp = json.loads(r.read().decode("utf-8"))
     msg = resp["choices"][0]["message"]
@@ -4970,10 +5076,17 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
     A NOTA do desafio de exatidão vale sempre (não só em `preciso`): motor que acerta mais
     responde primeiro, e o fraco só entra quando todos os melhores falharem. `preciso=True`
     continua existindo para marcar no log que a pergunta tem número.
-    `pergunta` é só um rótulo curto para os contadores de diagnóstico: com ele, dá para ver
-    quantas vezes a MESMA pergunta chamou `chamar_llm` (ferramentas, self-refine, `pensar_bem`).
+    `pergunta` recebe um `Pergunta` (ver `abrir_pergunta()`): id sorteado, sem texto, com
+    contador de requisições HTTP compartilhado entre todas as chamadas da mesma pergunta —
+    incluindo as tentativas internas de cada provedor. Texto como rótulo é ignorado.
     Devolve (texto, provedor_usado, erro_final)."""
     system = system if system is not None else ""
+    if isinstance(pergunta, Pergunta):
+        _CTX_PERGUNTA.set(pergunta)            # contador compartilhado desta pergunta
+    elif pergunta is not None:
+        # NUNCA agrupar pelo texto: identificador é sorteado, não derivado da pergunta.
+        log("rótulo textual de pergunta ignorado: use comum.abrir_pergunta() (id transitório)")
+        pergunta = None
     _conta = _contar_chamar_llm(pergunta)      # diagnóstico: conta, não limita
     try:
         _lim = limites_do_motor()
@@ -5085,6 +5198,15 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
                 _motivo_limite = _checar_limite(_lim, _inicio, _remotas, espera=15)
                 if _motivo_limite:
                     break
+                # Contador da pergunta já estourado: dormir 15 s para depois não enviar nada
+                # seria só perda de tempo (e o dono esperando).
+                _p_agora = _CTX_PERGUNTA.get()
+                if _p_agora is not None and _p_agora.limite_http and _p_agora.http >= _p_agora.limite_http:
+                    _motivo_limite = (f"pergunta {_p_agora.id}: {_p_agora.http}/"
+                                      f"{_p_agora.limite_http} requisição(ões) HTTP já enviadas "
+                                      f"nesta pergunta")
+                    log("limite por pergunta já atingido: não vale a pena esperar 15s")
+                    break
                 log("segunda passada: aguardando 15s e tentando de novo")
                 time.sleep(15)
                 random.shuffle(lista) if len(lista) > 1 else None
@@ -5129,6 +5251,14 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
                         pass
                     salvar_diagnostico(diag)
                     return _limpar_pensar(texto), p["nome"], None
+            except LimiteDePergunta as e:
+                # Contador compartilhado da pergunta estourou: a requisição NEM FOI ENVIADA.
+                _motivo_limite = str(e)
+                tentativas.append({"nome": p.get("nome") or p.get("id"),
+                                   "desfecho": "limite da pergunta",
+                                   "detalhe": str(e)[:200]})
+                log(f"limite por pergunta atingido ao tentar {p.get('id')} — nada mais é enviado")
+                break
             except Exception as e:
                 ms = int((time.time() - t0) * 1000)
                 ultimo_erro = e
@@ -5180,6 +5310,9 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
             texto = _chamar_provedor(_sv, mensagens, system)
             if texto and texto.strip():
                 return texto.strip(), "llm7-default", None
+        except LimiteDePergunta as e:
+            log(f"limite por pergunta atingido no salva-vidas: {e}")
+            return None, None, _erro_de_limite(str(e), _remotas)
         except Exception as e:
             ultimo_erro = e
     # ÚLTIMO RECURSO: motor local no próprio runner. Sem chave, sem cota, sem 429.
