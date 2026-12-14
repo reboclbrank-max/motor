@@ -472,6 +472,11 @@ def robos_cmd(filtro=""):
     return "\n".join(linhas)
 
 
+# Instrução curta que o motor local recebe no `!local` (o modelo pequeno ignora system grande).
+SISTEMA_LOCAL_CMD = ("Responda em português do Brasil, direto. Use SOMENTE os fatos fornecidos "
+                     "quando eles existirem; não invente número. Se não souber, diga que não sabe.")
+
+
 def local_cmd(pergunta):
     """Responde usando SÓ o motor local (roda na CPU do runner, sem chave e sem cota).
 
@@ -497,13 +502,22 @@ def local_cmd(pergunta):
         except Exception:
             pass
         pedido = (contexto + "\n\nPergunta do dono: " + pergunta) if contexto else pergunta
-        sistema = ("Responda em português do Brasil, direto. Use SOMENTE os fatos fornecidos "
-                   "quando eles existirem; não invente número. Se não souber, diga que não sabe.")
+        sistema = SISTEMA_LOCAL_CMD
         t0 = _t.time()
         texto, motivo = _ml.responder(pedido, sistema)
         dur = _t.time() - t0
+        if texto:
+            # Mesma limpeza do caminho de último recurso: o modelo pequeno devolve o bloco de
+            # contexto/instruções antes de responder. O que é citação curta, número ou data
+            # continua; e se o dono pediu a citação, nada é removido.
+            texto, avisos = C.tirar_eco_local(texto, pergunta=pergunta, system=sistema,
+                                              contexto=contexto)
+            if avisos:
+                C.log("motor local (!local): " + "; ".join(sorted(set(avisos))))
         if not texto:
-            return f"O motor local não respondeu ({motivo})."
+            return (f"O motor local não respondeu ({motivo})."
+                    + (" Ele repetiu o contexto em vez de responder; nada foi publicado no lugar."
+                       if motivo is None else ""))
         return f"{texto}\n\n---\n_(💻 motor local · {dur:.0f}s · sem chave, sem API, sem cota)_"
     except Exception as e:
         return f"⚠️ motor local falhou: `{str(e)[:160]}`"
