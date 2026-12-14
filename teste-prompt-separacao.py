@@ -28,8 +28,12 @@ LONGA = "# Memória longa\n\n- LONGA-MARCADOR: o dono prefere resposta curta."
 LICOES = "# Lições\n\n- LICAO-MARCADOR: nunca inventar números."
 IMPERIO = "IMPERIO-MARCADOR: estúdio com seis canais."
 PANORAMA = "PANORAMA-MARCADOR: resumo da semana."
-CONV_17 = ("# Conversa #17 — registro\n\n"
-           "- **13/12 09:00** — dono: CONV17-MARCADOR → eu: resposta da própria 17")
+CONV_17 = "\n".join(
+    ["# Conversa #17 — registro", "",
+     "- **02/12 09:00** — dono: CONV17-MARCADOR: prazo do devlog é 7 dias → eu: anotado"]
+    + [f"- **05/12 {9 + i % 12:02d}:00** — interação antiga {i:02d} desta conversa"
+       for i in range(1, 12)]
+    + ["- **13/12 09:00** — dono: CONV17-RECENTE-MARCADOR → eu: resposta da própria 17"])
 CONV_42 = ("# Conversa #42 — registro\n\n"
            "- **13/12 10:00** — dono: CONV42-MARCADOR → eu: resposta da outra 42")
 DIARIO = ("# Diário do assistente\n\n"
@@ -106,9 +110,13 @@ class ConversaAtual(Base):
         self.assertNotIn("CONV42-MARCADOR", juntos)
 
     def test_system_aponta_o_registro_da_propria_conversa(self):
+        """O system traz o COMEÇO da conversa (decisão antiga) e aponta o registro; o recente
+        continua vindo pelas mensagens, sem duplicar."""
         p = self.prompt(17)
         self.assertIn("MEMORIA/conversas/issue-17.md", p)
-        self.assertNotIn("CONV17-MARCADOR", p)      # não duplica o que já vai nas mensagens
+        self.assertEqual(p.count("CONV17-MARCADOR"), 1)      # decisão antiga: uma vez, no começo
+        self.assertNotIn("CONV17-RECENTE-MARCADOR", p)       # o recente vem nas mensagens
+        self.assertIn("o registro tem 13 interação", p)      # o corte está declarado
 
     def test_registro_da_outra_conversa_nao_entra(self):
         p = self.prompt(17)
