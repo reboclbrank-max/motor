@@ -124,6 +124,64 @@ MISTRAL_MODELO = os.environ.get("MISTRAL_MODELO", "mistral-small-latest").strip(
 
 MAX_HISTORICO = 60000   # histórico lido por resposta (dobrado na v3.3)
 MAX_SAIDA = 6000
+# ---- LIMITES DE CUSTO (desligados por padrão: 0 = sem limite) --------------------------------
+# Motivo: uma mensagem pode percorrer a fila de motores DUAS vezes, mais o salva-vidas e o motor
+# local. Sem teto, um dia ruim de provedores vira dezenas de chamadas por mensagem. Aqui os tetos
+# são explícitos, contados e informados — e o chat NUNCA inventa resposta quando o teto estoura.
+# `MOTOR_MAX_TENTATIVAS` conta só chamadas REMOTAS; `MOTOR_TEMPO_TOTAL` é o relógio de parede da
+# chamada inteira (inclui espera entre passadas e o motor local); `MOTOR_MAX_TOKENS` é o teto de
+# saída por resposta que vai no corpo do pedido.
+MARCA_LIMITE = "LIMITE:"
+LIMITES_PADRAO = {"tentativas": 0, "segundos": 0.0, "tokens": 0}
+
+
+def limites_do_motor(ambiente=None):
+    """Teto configurado para UMA chamada de `chamar_llm`. 0 (ou vazio) = sem limite.
+
+    Lido do ambiente a cada chamada: mudar o limite não exige alterar código, e um valor
+    inválido cai em 0 (sem limite) em vez de derrubar o chat.
+    """
+    amb = os.environ if ambiente is None else ambiente
+    def _num(nome, tipo):
+        try:
+            valor = tipo(amb.get(nome) or 0)
+        except (TypeError, ValueError):
+            log(f"limite {nome} inválido; usando 0 (sem limite)")
+            return tipo(0)
+        return valor if valor > 0 else tipo(0)
+    return {"tentativas": _num("MOTOR_MAX_TENTATIVAS", int),
+            "segundos": _num("MOTOR_TEMPO_TOTAL", float),
+            "tokens": _num("MOTOR_MAX_TOKENS", int)}
+
+
+def _agora():
+    """Relógio para medir tempo decorrido — monotônico quando existe, senão `time.time`.
+
+    Existe porque alguns testes trocam `comum.time` por um relógio falso (só `sleep`/`time`);
+    o código de produção não pode assumir que `monotonic` está lá.
+    """
+    return getattr(time, "monotonic", time.time)()
+
+
+def _checar_limite(lim, inicio, remotas, espera=0.0):
+    """Devolve "" quando pode seguir, ou o motivo do teto atingido.
+
+    Olha os dois tetos que podem parar uma chamada: número de chamadas REMOTAS já feitas e o
+    relógio de parede (com `espera` = o que ainda se pretende dormir).
+    """
+    if lim["tentativas"] and remotas >= lim["tentativas"]:
+        return f"tentativas {remotas}/{lim['tentativas']}"
+    if lim["segundos"]:
+        decorrido = _agora() - inicio + max(0.0, espera)
+        if decorrido >= lim["segundos"]:
+            return f"tempo {decorrido:.0f}s/{lim['segundos']:.0f}s"
+    return ""
+
+
+def teto_de_saida():
+    """Teto de tokens por resposta que vai no corpo do pedido (MOTOR_MAX_TOKENS ou MAX_SAIDA)."""
+    teto = limites_do_motor()["tokens"]
+    return teto or MAX_SAIDA
 MAX_RODADAS_FERRAMENTA = 4
 ASSINATURA = "🤖 **Assistente Rebocl**"
 CIDADE_PADRAO = os.environ.get("CIDADE_PADRAO", "Tobias Barreto,SE")
@@ -3559,6 +3617,13 @@ def _o_que_posso_afirmar(tentativas):
 def mensagem_de_falha(erro):
     """O que o dono lê quando não há resposta. Não finge que o chat respondeu."""
     detalhe = str(erro or "janelas dos motores fechadas")
+    if detalhe.startswith(MARCA_LIMITE):
+        # Teto de custo atingido: dizer o número, não vestir a falha de "janelas fechadas" e
+        # NUNCA preencher com texto inventado.
+        return ("🚦 **Não respondi: o teto de custo desta chamada foi atingido** (" +
+                detalhe[len(MARCA_LIMITE):].strip() + ").\n"
+                "Nada foi inventado e nenhuma resposta foi publicada como se viesse de um motor. "
+                "Reprocesse mais tarde ou aumente o teto (MOTOR_MAX_TENTATIVAS / MOTOR_TEMPO_TOTAL).")
     if detalhe.startswith(MARCA_SEM_ROTA):
         return ("🚦 **Não respondi — nenhuma rota aprovada chegou a ser chamada.**\n\n" + detalhe)
     if detalhe.startswith(MARCA_CHAMOU_SEM_RESPOSTA):
@@ -3903,7 +3968,7 @@ def _chamar_gemini(p, mensagens, system, modelo=None):
     for m in mensagens:
         papel = "model" if m["role"] == "assistant" else "user"
         conteudo.append({"role": papel, "parts": [{"text": m["content"]}]})
-    config = {"maxOutputTokens": MAX_SAIDA, "temperature": 0.7}
+    config = {"maxOutputTokens": teto_de_saida(), "temperature": 0.7}
     if "flash" in modelo.lower() or "lite" in modelo.lower():
         config["thinkingConfig"] = {"thinkingBudget": 0}
     corpo = {"systemInstruction": {"parts": [{"text": system}]}, "contents": conteudo,
@@ -3952,7 +4017,7 @@ def _chamar_openai(p, mensagens, system, modelo=None):
     corpo = {
         "model": modelo or p["modelo"],
         "messages": [{"role": "system", "content": system}] + mensagens,
-        "max_tokens": MAX_SAIDA,
+        "max_tokens": teto_de_saida(),
         "temperature": 0.7,
     }
     if p.get("id") == "pollinations":
@@ -4078,7 +4143,7 @@ def _chamar_llm7_modelo(p, mensagens, system, modelo):
     corpo = {
         "model": modelo,
         "messages": [{"role": "system", "content": system}] + mensagens,
-        "max_tokens": 4000,
+        "max_tokens": min(4000, teto_de_saida()),
         "temperature": 0.7,
     }
     req = urllib.request.Request(p["base"].rstrip("/") + "/chat/completions",
@@ -4814,6 +4879,10 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
     continua existindo para marcar no log que a pergunta tem número.
     Devolve (texto, provedor_usado, erro_final)."""
     system = system if system is not None else ""
+    _lim = limites_do_motor()
+    _inicio = _agora()
+    _remotas = 0            # chamadas remotas feitas nesta execução
+    _motivo_limite = ""     # se o teto estourar, para aqui e informa — sem inventar resposta
     todos = [p for p in montar_provedores() if not p.get("so_comite")]
     # SEPARAÇÃO POR APROVAÇÃO: motor com chave é rota aprovada; sem chave só com opt-in explícito.
     aprovados, sem_aprovacao = separar_rotas(todos)
@@ -4912,10 +4981,17 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
                 log("emergência: tentando os motores de nota baixa (reserva)")
                 lista = _reserva_nota + ordenados
             else:
+                _motivo_limite = _checar_limite(_lim, _inicio, _remotas, espera=15)
+                if _motivo_limite:
+                    break
                 log("segunda passada: aguardando 15s e tentando de novo")
                 time.sleep(15)
                 random.shuffle(lista) if len(lista) > 1 else None
         for p in lista:
+            _motivo_limite = _checar_limite(_lim, _inicio, _remotas)
+            if _motivo_limite:
+                break
+            _remotas += 1
             tentados.append(p.get("nome") or p.get("id") or "?")
             t0 = time.time()
             try:
@@ -4975,12 +5051,25 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
         diag["provedores"] = estados
         diag["ultima_falha"] = {"quando": agora_iso, "erro": str(ultimo_erro)[:300]}
         salvar_diagnostico(diag)
+        if _motivo_limite:
+            break
+    if _motivo_limite:
+        log(f"teto atingido ({_motivo_limite}): parei de chamar motor — "
+            f"{_remotas} chamada(s) remota(s) nesta execução")
+        if reserva_recusa:
+            log(f"resposta de recusa de '{reserva_recusa[1]}' descartada: o teto veio antes")
+        return None, None, f"{MARCA_LIMITE} {_motivo_limite}; {_remotas} chamada(s) remota(s)"
     if reserva_recusa:
         log("todos os motores disponíveis se recusaram; devolvendo a resposta menos bloqueada")
         return _limpar_pensar(reserva_recusa[0]), reserva_recusa[1], None
     # SALVA-VIDAS: todos falharam → tenta o seletor durável "default" da llm7
     # (cota própria e separada, documentada; provado vivo em 10/10/2026 com tudo 429)
+    _motivo_limite = _checar_limite(_lim, _inicio, _remotas)
+    if _motivo_limite:
+        log(f"teto atingido antes do salva-vidas ({_motivo_limite}): nada mais é chamado")
+        return None, None, f"{MARCA_LIMITE} {_motivo_limite}; {_remotas} chamada(s) remota(s)"
     if LLM7_AUTORIZADO:
+        _remotas += 1
         try:
             _sv = {"nome": "LLM7 default (salva-vidas)", "id": "llm7-default", "tipo": "llm7",
                    "base": (os.environ.get("RELE_LLM7") or "https://api.llm7.io/v1").rstrip("/"),
@@ -4997,7 +5086,14 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
     # quebrar nada — ele é reforço, não dependência.
     try:
         import motor_local as _ml
-        if _ml.disponivel():
+        # O motor local não gasta cota, mas gasta ~90 s de relógio: sob teto de tempo curto ele
+        # não é iniciado (iniciar e ser interrompido seria pior: tempo perdido sem resposta).
+        _resta = (_lim["segundos"] - (_agora() - _inicio)) if _lim["segundos"] else None
+        _cabe_local = _resta is None or _resta >= 30
+        if not _cabe_local:
+            log(f"teto de tempo: motor local não iniciado ({_resta:.0f}s restantes; ele precisa "
+                f"de ~90 s) — nada é inventado no lugar dele")
+        if _ml.disponivel() and _cabe_local:
             _pergunta = ""
             for _m in reversed(mensagens):
                 if _m.get("role") == "user":
