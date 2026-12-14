@@ -78,9 +78,13 @@ def autocriticar():
     licoes = ["- (auto) " + re.sub(r"^[-*\s\d.]*", "", l).strip()[:180]
               for l in texto.splitlines() if l.strip().startswith(("-", "*", "1.", "2.", "3."))]
     licoes = licoes[:3] or ["- (auto) manter o rumo"]
-    C.acrescentar_memoria(C.ARQ_LICOES, "\n".join(licoes),
-                          titulo="# Lições que o dono ensinou (obediência obrigatória)\n")
-    return f"🪞 Autocrítica gravada ({len(licoes)} lição/ões) via {motor}."
+    # `acrescentar_licoes` compara com o que já está gravado: lição repetida não entra de novo
+    # (o arquivo real tinha 57 linhas repetidas em 14/12/2026). Nada é apagado.
+    gravadas = C.acrescentar_licoes(licoes)
+    if not gravadas:
+        return (f"🪞 Autocrítica feita via {motor}: as lições de hoje já estavam na memória "
+                f"— nada repetido.")
+    return f"🪞 Autocrítica gravada ({gravadas} lição/ões novas, de {len(licoes)}) via {motor}."
 
 
 if __name__ == "__main__":

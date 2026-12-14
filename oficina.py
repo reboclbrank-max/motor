@@ -5,6 +5,7 @@ diário, fila de respostas) e PROPÕE uma ferramenta nova em Python pra si mesma
 O código NÃO roda sozinho — fica em MEMORIA/oficina/ como proposta; o engenheiro
 (a dupla dono+Arena) revisa na sessão seguinte e pluga as boas. É assim que ela
 'cria a própria inteligência' com segurança: ela projeta, o humano aprova."""
+import json
 import re
 
 import comum as C
@@ -12,11 +13,38 @@ import comum as C
 ARQ_OFICINA = "MEMORIA/oficina/index.md"
 
 
+def _resumo_da_fila():
+    """A fila de perguntas sem resposta, em contagem — sem texto de pergunta."""
+    try:
+        itens = json.loads(C.ler_remoto(C.ARQ_FILA_RESPOSTAS, "[]") or "[]")
+    except Exception:
+        return "fila ilegível nesta execução"
+    if not isinstance(itens, list) or not itens:
+        return "nenhuma pergunta pendente"
+    tipos = {}
+    for item in itens:
+        if not isinstance(item, dict):
+            continue
+        try:
+            tipo = C.categoria_da_pergunta(item.get("texto") or "")
+        except Exception:
+            tipo = "não classificada"
+        tipos[tipo] = tipos.get(tipo, 0) + 1
+    partes = [f"{len(itens)} pergunta(s) pendente(s)",
+              "tipos: " + ", ".join(f"{k} ({v})" for k, v in sorted(tipos.items()))]
+    datas = sorted(str(i.get("em") or "")[:10] for i in itens if isinstance(i, dict) and i.get("em"))
+    if datas:
+        partes.append(f"mais antiga: {datas[0]}")
+    return "\n".join("- " + p for p in partes)
+
+
 def propor_ferramenta():
     melhorias = C.ler_remoto("MEMORIA/melhorias.md", "")
     pendencias = "\n".join(melhorias.splitlines()[-15:])
-    diario = "\n".join([l for l in C.ler_remoto(C.ARQ_DIARIO, "").splitlines() if l.strip()][-15:])
-    fila = C.ler_remoto(C.ARQ_FILA_RESPOSTAS, "[]")[:400]
+    # Nada de fala crua no prompt: o diário tem "dono: <fala> -> eu: <resposta>" de conversas
+    # variadas. Vai a contagem (interações, motores, período); a fila vai por tipo e idade.
+    diario = C.resumo_do_diario(C.ler_remoto(C.ARQ_DIARIO, ""), 15)
+    fila = _resumo_da_fila()
     prompt = (
         "Você é a Assistente Rebocl, na sua OFICINA: o momento em que você melhora a si mesma.\n\n"
         "Pendências anotadas pelo vigia:\n" + (pendencias or "(vazio)") +
