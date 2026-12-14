@@ -2196,7 +2196,7 @@ def notificar(titulo, texto, dados=None, tipo="aviso", dedupe_min=90):
     if dedupe_min and tipo != "teste":
         numero_repetido = _ja_avisado_recente(titulo, dedupe_min)
         if numero_repetido:
-            log(f"notificar: '{titulo[:50]}' já avisado há pouco (conversa #{numero_repetido}) — não repito")
+            log(f"notificar: '{titulo[:50]}' já avisado há pouco — não repito")
             return []
         trava = _reclamar_aviso(titulo)
         if trava is False:
@@ -5696,6 +5696,54 @@ def _cache_e_informativo(texto):
     # Recibo/progresso pertence à origem; cache de texto nunca prova execução nova.
     return not bool(re.search(r"recibo do trabalho|entregue para revis[aã]o|salvo em|MEMORIA/entregas|\b[0-9a-f]{32}\b|\[\[TRABALHO:",texto or '',re.I))
 
+# Pergunta que depende do calendário NÃO pode ser respondida por resposta de outro dia: "hoje",
+# "esta semana" e "ontem" mudam de resposta sem ninguém avisar.
+RE_DEPENDE_DA_DATA = re.compile(
+    r"(?i)\b(hoje|agora|neste momento|no momento|atualmente|"
+    r"esta semana|nesta semana|essa semana|semana que vem|semana passada|"
+    r"ontem|amanh[aã]|este m[eê]s|neste m[eê]s|esse m[eê]s|este ano|neste ano|"
+    r"que dia [eé]|quantos? dias (?:faz|se passaram))\b")
+CACHE_VALIDADE_DIAS = 30     # acima disso a resposta guardada não serve de atalho, mesmo parada
+
+
+def _impressao_da_conversa(numero):
+    """Impressão da ÚLTIMA interação registrada da conversa — hash, nunca o texto.
+
+    Serve para saber se a conversa andou depois da resposta guardada: se andou, a decisão pode ter
+    mudado (inclusive sem o dono repetir a pergunta) e o atalho não serve.
+    """
+    try:
+        texto = ler(f"MEMORIA/conversas/issue-{int(numero)}.md", "")
+    except Exception:
+        return None
+    linhas = [l.strip() for l in (texto or "").splitlines() if l.strip()]
+    if not linhas:
+        return None
+    return hashlib.sha256(linhas[-1].encode("utf-8")).hexdigest()[:16]
+
+
+def _idade_da_entrada(em):
+    """(dias, dia local) da resposta guardada; (None, None) se a data não for legível."""
+    try:
+        utc = datetime.strptime(str(em)[:16], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+    except Exception:
+        return None, None
+    dias = (datetime.now(timezone.utc) - utc).total_seconds() / 86400
+    try:
+        dia = (utc.astimezone(ZoneInfo(FUSO_PADRAO)).strftime("%Y-%m-%d") if ZoneInfo
+               else utc.strftime("%Y-%m-%d"))
+    except Exception:
+        dia = utc.strftime("%Y-%m-%d")
+    return dias, dia
+
+
+def _hoje_local():
+    try:
+        return (datetime.now(ZoneInfo(FUSO_PADRAO)) if ZoneInfo else agora()).strftime("%Y-%m-%d")
+    except Exception:
+        return agora().strftime("%Y-%m-%d")
+
+
 def _conversa_da_entrada(entrada):
     """Número da conversa onde a entrada do cache nasceu (None = não registrado)."""
     n = (entrada or {}).get("n")
@@ -5710,11 +5758,18 @@ def _conversa_da_entrada(entrada):
 def _entrada_do_cache(pergunta, conversa=None):
     """Entrada do cache que serve a esta pergunta NESTA conversa (a mais recente), ou None.
 
-    POR QUE A CONVERSA IMPORTA (medido em 14/12/2026 com conversas fictícias): o cache era só
-    `hash(pergunta)`. A mesma pergunta feita em outra conversa recebia a resposta produzida na
-    primeira — com decisão, data e nome de outro assunto. Atalho que troca de assunto é pior que
-    espera. Agora só serve a entrada nascida na MESMA conversa; entrada antiga sem procedência
-    (`n`) não serve de atalho, e continua valendo só para o cérebro de reserva, que é rotulado.
+    Três portas, e cada uma nasceu de um defeito medido:
+
+    1. **conversa** (14/12/2026): o cache casava só `hash(pergunta)`. A mesma pergunta feita em
+       outra conversa recebia a resposta da primeira — com decisão, data e nome de outro assunto.
+    2. **conversa andou** (14/12/2026): se houve interação registrada DEPOIS da resposta guardada,
+       a decisão pode ter mudado **sem o dono repetir a pergunta** ("mude o prazo para 7 dias").
+       O atalho guarda a impressão da última interação e só serve se ela for a mesma.
+    3. **pergunta de calendário** (14/12/2026): "hoje", "esta semana", "ontem" mudam de resposta
+       sem ninguém avisar — só serve resposta do MESMO DIA local. E qualquer entrada acima de
+       `CACHE_VALIDADE_DIAS` fica de fora.
+
+    Nada disso imprime número de conversa nem data em log público: só o motivo, agregado.
     """
     try:
         bruto = ler_remoto(ARQ_RESPOSTAS, "[]")
@@ -5729,15 +5784,32 @@ def _entrada_do_cache(pergunta, conversa=None):
             if not _cache_e_informativo(e.get("r")):
                 continue
             nascida = _conversa_da_entrada(e)
-            if alvo is None:
-                if nascida is not None:
+            if alvo is not None:
+                if nascida is None:
+                    log("cache: não serviu como atalho (motivo: resposta sem procedência)")
                     continue
-            elif nascida != alvo:
-                de_onde = (f"da conversa #{nascida}" if nascida is not None
-                           else "sem conversa registrada")
-                log(f"cache: resposta {de_onde} ({e.get('em') or 'sem data'}) "
-                    f"não serve de atalho nesta conversa")
-                continue
+                if nascida != alvo:
+                    log("cache: não serviu como atalho (motivo: resposta de outra conversa)")
+                    continue
+                dias, dia = _idade_da_entrada(e.get("em"))
+                if dias is None:
+                    log("cache: não serviu como atalho (motivo: data ilegível)")
+                    continue
+                if dias > CACHE_VALIDADE_DIAS:
+                    log("cache: não serviu como atalho (motivo: resposta antiga demais)")
+                    continue
+                if RE_DEPENDE_DA_DATA.search(pergunta or ""):
+                    if dia != _hoje_local():
+                        log("cache: não serviu como atalho (motivo: pergunta depende da data)")
+                        continue
+                    # pergunta de calendário: só vale do mesmo dia e com a conversa parada
+                guardada = e.get("l")
+                atual = _impressao_da_conversa(alvo)
+                if not guardada or not atual or guardada != atual:
+                    log("cache: não serviu como atalho (motivo: conversa mudou depois da resposta)")
+                    continue
+            elif nascida is not None:
+                continue                        # sem conversa informada, entrada com origem não serve
             return e
     except Exception:
         pass
@@ -5962,6 +6034,9 @@ def registrar_resposta_cache(pergunta, resposta, conversa=None):
         if conversa is not None:
             try:
                 nova["n"] = int(conversa)      # procedência: de qual conversa esta resposta veio
+                # impressão da última interação registrada: se a conversa andar depois, o atalho
+                # para de valer (a decisão pode ter mudado sem repetirem a pergunta)
+                nova["l"] = _impressao_da_conversa(conversa)
             except (TypeError, ValueError):
                 pass
         entradas.append(nova)

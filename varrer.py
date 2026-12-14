@@ -163,7 +163,7 @@ def pendentes(limite_dias=None, diagnostico=None):
         try:
             comentarios = comentarios_verificados(numero)
         except Exception as e:
-            log(f"conversa #{numero}: comentários ilegíveis ({type(e).__name__})")
+            log(f"varredura: comentários ilegíveis em uma conversa ({type(e).__name__})")
             raise RuntimeError("comentarios_nao_observaveis") from e
         respondidas = {_marca_de(c.get("body")) for c in comentarios
                        if C.comentario_e_resposta_final(c)}
@@ -248,7 +248,7 @@ def _processar(issue, comentario):
             if A.eh_objetivo(pedido) and A.aguardando_ci(numero,marca,pedido):return ADIADO
         return confirmado
     except Exception as e:
-        log(f"conversa #{numero}: falhou ({type(e).__name__}: {str(e)[:120]})")
+        log(f"varredura: uma conversa falhou ({type(e).__name__}: {str(e)[:120]})")
         return False
 
 
