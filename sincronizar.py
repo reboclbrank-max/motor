@@ -217,11 +217,11 @@ def _baixar_sem_trava():
             base[caminho] = sha
         except Exception as e:
             erros += 1
-            # Antes saía só o tipo da exceção ("HTTPError"), sem caminho nem código: foi o que
-            # deixou o laudo de 03/11 em aberto. Agora o arquivo e o status aparecem, sem conteúdo.
+            # O nome pertence ao repositório privado; Actions do motor é público.
+            # Use o mesmo identificador opaco dos demais caminhos de sincronização.
             codigo = getattr(e, "code", None)
             log("falha ao baixar arquivo:", _motivo_seguro(e),
-                "->", caminho, ("HTTP %s" % codigo) if codigo else "(sem código)")
+                "->", "id=" + _id_caminho(caminho), ("HTTP %s" % codigo) if codigo else "(sem código)")
     # Sem base completa, um passo always() não deve enviar arquivos órfãos/antigos.
     if not erros:
         try:
