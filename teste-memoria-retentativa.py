@@ -9,8 +9,8 @@ O que este teste cerca:
   * 403 passageiro em GET é repetido e não vira falha;
   * 403 definitivo sobe como erro depois das tentativas (não fica em laço);
   * PUT com 403 NÃO é repetido (escrita pode ter sido aceita);
-  * download com arquivo impossível: volta 1, não grava manifesto e o log diz QUAL arquivo e
-    QUAL código (sem imprimir conteúdo);
+  * download com arquivo impossível: volta 1, não grava manifesto e o log identifica o arquivo
+    por ID opaco e informa o código, sem imprimir caminho nem conteúdo;
   * nada dorme de verdade.
 """
 import contextlib
@@ -126,7 +126,8 @@ class DownloadIncompleto(unittest.TestCase):
 
         texto = saida.getvalue()
         self.assertEqual(codigo, 1, "base incompleta tem de impedir o envio")
-        self.assertIn(self.alvo, texto, "o log precisa dizer QUAL arquivo falhou")
+        self.assertNotIn(self.alvo, texto, "caminho da memória privada não pode aparecer no log público")
+        self.assertIn("id=" + S._id_caminho(self.alvo), texto, "o ID opaco deve permitir correlacionar a falha")
         self.assertIn("HTTP 403", texto, "o log precisa dizer o código, não só o tipo")
         self.assertNotIn("conteudo", texto, "o log não imprime conteúdo da memória")
         self.assertFalse(Path(S.MANIFESTO).exists(), "sem base completa, nenhum manifesto é gravado")
