@@ -44,7 +44,7 @@ def contexto_da_casa(pergunta, com_origem=False):
     except Exception as e:
         try:
             import comum as _C
-            _C.log(f"contexto vivo falhou ({type(e).__name__}: {str(e)[:80]}); "
+            _C.log(f"contexto vivo falhou ({type(e).__name__}); "
                    "usando a reserva com cuidados mínimos")
         except Exception:
             pass

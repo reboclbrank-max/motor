@@ -289,13 +289,23 @@ def main():
 
         # a queda real: camada nova levanta exceção → responder usa a reserva, não a camada crua
         def explodir(*_a, **_k):
-            raise RuntimeError("falha fictícia da camada nova")
+            raise RuntimeError("SENTINELA_PRIVADA_DE_TESTE")
         V.diagnosticar = explodir
+        import comum as C
         import responder
-        texto, origem = responder.contexto_da_casa("quantos downloads o itch teve", com_origem=True)
+        logs = []
+        log_original = C.log
+        C.log = lambda *args: logs.append(" ".join(map(str, args)))
+        try:
+            texto, origem = responder.contexto_da_casa("quantos downloads o itch teve", com_origem=True)
+        finally:
+            C.log = log_original
         ok("camada nova falhando, a queda é a reserva com cuidados mínimos",
            origem == "contexto de reserva" and "modo reduzido" in texto and "999" not in texto,
            (origem, texto[:200]))
+        ok("mensagem da exceção não aparece no log",
+           "SENTINELA_PRIVADA_DE_TESTE" not in "\n".join(logs) and any("RuntimeError" in x for x in logs),
+           logs)
     finally:
         dados.montar_contexto = original_dados
         V.diagnosticar = original_diag
