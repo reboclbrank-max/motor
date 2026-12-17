@@ -231,6 +231,21 @@ class Sincronizacao(unittest.TestCase):
     def test_novo_arquivo_com_colisao_remota_nao_sobrescreve(self):
         self.baixar();self.store['MEMORIA/novo.md']=b'de outro';Path('MEMORIA/novo.md').write_bytes(b'meu')
         self.assertEqual(S.subir(),1);self.assertEqual(self.store['MEMORIA/novo.md'],b'de outro')
+    def test_falha_download_nao_expoe_caminho_da_memoria_privada(self):
+        caminho = 'MEMORIA/registro-ficticio.json'
+        self.store = {caminho: b'conteudo-ficticio'}
+        out = io.StringIO()
+        def falhar(metodo, rota, corpo=None):
+            if '/git/blobs/' in rota:
+                raise RuntimeError('erro-ficticio')
+            return self.api(metodo, rota, corpo)
+        with patch.object(S, '_http', side_effect=falhar), contextlib.redirect_stdout(out):
+            self.assertEqual(S.baixar(), 1)
+        log = out.getvalue()
+        self.assertNotIn(caminho, log)
+        self.assertIn('id=' + S._id_caminho(caminho), log)
+        self.assertNotIn('conteudo-ficticio', log)
+
     def test_falha_individual_download_nao_cria_base_valida(self):
         self.baixar()
         with patch.object(S,'_http',side_effect=lambda m,p,c=None: (_ for _ in ()).throw(RuntimeError('503')) if '/git/blobs/' in p else self.api(m,p,c)):
