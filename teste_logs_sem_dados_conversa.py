@@ -10,6 +10,7 @@ import unittest
 import urllib.error
 import urllib.request
 import http
+import io
 from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).parent
@@ -33,6 +34,9 @@ def common_ns(**extra):
           "MARCA_DO_ROBO": "<!--robo:",
           "log": lambda *args: None}
     ns.update(extra)
+    segredo_node = next(n for n in COMMON_TREE.body if isinstance(n, ast.Assign)
+                        and any(isinstance(t, ast.Name) and t.id == "SEGREDO" for t in n.targets))
+    exec(compile(ast.Module(body=[segredo_node], type_ignores=[]), "production-source.py", "exec"), ns)
     load_functions(COMMON_TREE, COMMON_SOURCE,
                    ["resumo_erro_publico", "comentario_com_id", "editar_comentario",
                     "registrar_placar", "registrar_resposta_cache", "registrar_conversa"], ns)
@@ -116,11 +120,12 @@ class LogsSemDadosDaConversa(unittest.TestCase):
         ns = common_ns(urllib=urllib, http=http, API="https://api.github.com", GH_TOKEN="TOKEN-FICTICIO")
         load_functions(COMMON_TREE, COMMON_SOURCE, ["gh"], ns)
         rota = "https://api.github.com/repos/REPO-FAKE/issues/987654/comments?SENTINEL_QUERY"
-        erro = urllib.error.HTTPError(rota, 404, "SENTINEL_BODY", {}, None)
+        fake_credential = "ghp_" + "A" * 30
+        erro = urllib.error.HTTPError(rota, 404, "SENTINEL_BODY", {}, io.BytesIO(("SENTINEL_BODY " + fake_credential).encode()))
         with patch("urllib.request.urlopen", side_effect=erro), patch("time.sleep"):
             with self.assertRaises(RuntimeError) as capturado:
                 ns["gh"]("GET", "/repos/REPO-FAKE/issues/987654/comments?SENTINEL_QUERY")
-        self.assertEqual(str(capturado.exception), "GitHub API GET → HTTP 404")
+        self.assertEqual(str(capturado.exception), "GitHub API GET → HTTP 404 : [omitido]")
         for sentinela in ("REPO-FAKE", "987654", "SENTINEL", "comments?"):
             self.assertNotIn(sentinela, str(capturado.exception))
 
@@ -129,9 +134,9 @@ class LogsSemDadosDaConversa(unittest.TestCase):
         load_functions(COMMON_TREE, COMMON_SOURCE, ["gh"], ns)
         erro = urllib.error.URLError("SENTINEL_HOST_REASON")
         with patch("urllib.request.urlopen", side_effect=erro), patch("time.sleep"):
-            with self.assertRaises(RuntimeError) as capturado:
+            with self.assertRaises(urllib.error.URLError) as capturado:
                 ns["gh"]("GET", "/repos/REPO-FAKE/contents/private-path")
-        self.assertEqual(str(capturado.exception), "GitHub API GET: transporte indisponível (URLError)")
+        self.assertIn("GitHub API GET: transporte indisponível", str(capturado.exception))
         self.assertNotIn("SENTINEL", str(capturado.exception))
         self.assertNotIn("REPO-FAKE", str(capturado.exception))
 

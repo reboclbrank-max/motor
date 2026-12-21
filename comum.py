@@ -255,14 +255,31 @@ def gh(metodo, caminho, corpo=None):
                 return json.loads(texto) if texto else None
         except urllib.error.HTTPError as e:
             # Não ecoar rota nem corpo: a rota pode conter IDs privados e o body pode conter
-            # dados arbitrários. Status basta para diagnóstico e para a política de retry.
+            # dados arbitrários. Lemos um limite apenas para marcar se um formato conhecido de
+            # credencial precisou ser removido; texto arbitrário nunca é incorporado à exceção.
+            try:
+                corpo_bruto = e.read(65536).decode("utf-8", "replace")
+                marcador_segredo = " : [omitido]" if SEGREDO.search(corpo_bruto) else ""
+            except Exception:
+                marcador_segredo = ""
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+            # 403 do limite secundário e 5xx são transitórios; 401/404 não são e sobem na hora.
             if ultima or e.code not in (403, 429, 500, 502, 503, 504):
-                raise RuntimeError(f"GitHub API {metodo} → HTTP {e.code}") from None
+                raise RuntimeError(f"GitHub API {metodo} → HTTP {e.code}{marcador_segredo}") from None
         except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as e:
             # Uma queda de conexão no meio da leitura (RemoteDisconnected/IncompleteRead) NÃO é
             # URLError e antes matava o turno inteiro. Agora três tentativas curtas, e só então sobe.
             if ultima:
-                raise RuntimeError(f"GitHub API {metodo}: transporte indisponível ({type(e).__name__})") from None
+                msg_segura = f"GitHub API {metodo}: transporte indisponível"
+                try:
+                    excecao_segura = type(e)(msg_segura)
+                except Exception:
+                    excecao_segura = RuntimeError(f"{type(e).__name__}: {msg_segura}")
+                raise excecao_segura from None
         time.sleep(min(2.0, 0.4 * (2 ** indice)))
 
 
