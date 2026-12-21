@@ -290,11 +290,21 @@ def eh_pausa_por_revisao(e):
 
 
 def linha_de_bloqueio(nome, e):
-    """Linha de log do log PÚBLICO: motivo curto, sem segredo e sem dado privado."""
+    """Linha de log público: mensagem só aparece se for razão fixa aprovada."""
     if eh_pausa_por_revisao(e):
-        # Não registrar texto de exceção em log público: pode conter dados privados,
-        # cabeçalhos ou URLs mesmo quando o filtro de credenciais não os reconhece.
-        return f'{nome} pausada por revisão: {type(e).__name__}'
+        bruto = str(e or "")
+        if not bruto.strip():
+            detalhe = "sem motivo declarado"
+        elif re.search(r'ghp_[A-Za-z0-9]{15,}|sk-[A-Za-z0-9]{15,}|github_pat_[A-Za-z0-9_]{20,}', bruto):
+            # Mostra que havia texto de motivo, sem ecoar o valor nem o contexto ao redor.
+            detalhe = "[omitido]"
+        elif bruto == "Worker mudou; agenda aguarda revisão do pin, sem efeitos.":
+            # Motivo fixo, conhecido e operacionalmente útil; demais textos podem vir do modelo,
+            # de checkpoint privado ou de uma exceção remota, então não são publicados.
+            detalhe = bruto
+        else:
+            detalhe = "motivo privado omitido"
+        return f'{nome} pausada por revisão: {detalhe[:120]}'
     # Erro de verdade: somente classe, nunca a mensagem potencialmente sensível.
     return f'{nome} indisponível: {type(e).__name__}'
 

@@ -29,7 +29,7 @@ class Revisao(Exception):
 class LogsPublicosTests(unittest.TestCase):
     def setUp(self):
         self.logs = []
-        self.ns = {"re": re, "os": __import__("os"), "SEGREDO": re.compile(r"SENTINEL_TOKEN_[A-Z0-9]+"),
+        self.ns = {"re": re, "os": __import__("os"), "SEGREDO": re.compile(r"SENTINEL_TOKEN_[A-Z0-9]+|ghp_[A-Za-z0-9]{15,}|sk-[A-Za-z0-9]{15,}|github_pat_[A-Za-z0-9_]{20,}"),
                    "Revisao": Revisao, "SentinelException": SentinelException,
                    "log": self.logs.append, "ADIADO": object(),
                    "C": type("C", (), {"REPO_ROBO": "fixture-repo", "gh": staticmethod(lambda *a, **k: (_ for _ in ()).throw(
@@ -59,8 +59,25 @@ class LogsPublicosTests(unittest.TestCase):
     def test_revisao_nao_publica_mensagem_interna(self):
         e = Revisao("SENTINEL_TOKEN_FAKE anotação privada")
         msg = self.ns["linha_de_bloqueio"]("agenda", e)
-        self.assertEqual(msg, "agenda pausada por revisão: Revisao")
+        self.assertEqual(msg, "agenda pausada por revisão: motivo privado omitido")
         self.assertNotIn("anotação privada", msg)
+        frase = "Worker mudou; agenda aguarda revisão do pin, sem efeitos."
+        known = Revisao(frase)
+        self.assertEqual(self.ns["linha_de_bloqueio"]("agenda", known),
+                         "agenda pausada por revisão: " + frase)
+        # Permissão é comparação exata: espaços extras e variações não passam.
+        for near_match in (" " + frase, frase + " ", frase[:-1] + "!"):
+            near_msg = self.ns["linha_de_bloqueio"]("agenda", Revisao(near_match))
+            self.assertNotIn(frase, near_msg)
+            self.assertNotIn(near_match, near_msg)
+            self.assertIn("motivo privado omitido", near_msg)
+        self.assertEqual(self.ns["linha_de_bloqueio"]("agenda", Revisao("   ")),
+                         "agenda pausada por revisão: sem motivo declarado")
+        secret = Revisao("sentinela ghp_" + "A" * 30 + " trailing-private-text")
+        secret_msg = self.ns["linha_de_bloqueio"]("agenda", secret)
+        self.assertIn("[omitido]", secret_msg)
+        self.assertNotIn("ghp_", secret_msg)
+        self.assertNotIn("trailing-private-text", secret_msg)
 
     def test_processar_registra_so_classe_e_retorna_false(self):
         import sys, types
