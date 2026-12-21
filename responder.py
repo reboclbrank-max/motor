@@ -956,6 +956,11 @@ def principal():
         return _principal_com_origem(dados)
 
 
+def _log_inicio_modo_pensar():
+    """Sinal operacional sem copiar pergunta ou conteúdo da conversa para stdout público."""
+    C.log("modo pensar: solicitação iniciada")
+
+
 def _principal_com_origem(dados):
     t_inicio = time.time()
 
@@ -1104,7 +1109,7 @@ def _principal_com_origem(dados):
         m = re.match(r"^/?pensar\s*:?\s+(.+)$", texto, re.IGNORECASE | re.DOTALL)
         if m:
             pergunta = m.group(1).strip()
-            C.log(f"modo pensar: {pergunta[:80]!r}")
+            _log_inicio_modo_pensar()
             resposta_p, info = C.pensar_bem(pergunta, C.montar_system(numero))
             if resposta_p:
                 responder(numero, resposta_p, marca, extra=f"🧠 modo pensar — {info}")

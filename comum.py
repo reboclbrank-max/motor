@@ -191,6 +191,18 @@ def log(*args):
     print(*args, flush=True)
 
 
+def resumo_erro_publico(e):
+    """Classe e, se disponível, código HTTP; nunca mensagem, corpo ou rota da exceção."""
+    nome = type(e).__name__
+    codigo = getattr(e, "code", None)
+    if not (isinstance(codigo, int) and 100 <= codigo <= 599):
+        # `gh()` encapsula HTTPError como RuntimeError e preserva o status na mensagem.
+        # Extrair somente os três dígitos; nunca propagar texto arbitrário nem caminho.
+        m = re.search(r"\bHTTP\s+([1-5][0-9]{2})\b", str(e))
+        codigo = int(m.group(1)) if m else None
+    return f"{nome} (HTTP {codigo})" if codigo else nome
+
+
 # ================================================================ GitHub
 
 # Credencial em texto nunca deve chegar a log, comentário ou memória. O mesmo filtro que o log
@@ -6094,7 +6106,7 @@ def registrar_placar(motor_nome, categoria, ok=True, ruim=False, tempo_s=0.0):
                         "placar de motores atualizado")
         return True
     except Exception as e:
-        log(f"placar: falha ao registrar ({e})")
+        log(f"placar: falha ao registrar ({resumo_erro_publico(e)})")
         return False
 
 
@@ -6285,7 +6297,7 @@ def registrar_resposta_cache(pergunta, resposta, conversa=None):
         return escrever_remoto(ARQ_RESPOSTAS, json.dumps(entradas, ensure_ascii=False, indent=1),
                                "cache de respostas atualizado")
     except Exception as e:
-        log(f"cache de respostas: falha ao registrar ({e})")
+        log(f"cache de respostas: falha ao registrar ({resumo_erro_publico(e)})")
         return False
 
 
@@ -6359,5 +6371,5 @@ def registrar_conversa(numero, dono_texto, resposta_texto, motor_nome=""):
                     raise
                 time.sleep(2)
     except Exception as e:
-        log(f"registro da conversa falhou: {e}")
+        log(f"registro da conversa falhou: {resumo_erro_publico(e)}")
     return False

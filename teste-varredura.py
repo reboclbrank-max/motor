@@ -247,3 +247,11 @@ _resultado_logs = _unittest.TextTestRunner(verbosity=1).run(
 if not _resultado_logs.wasSuccessful():
     sys.exit(1)
 print("contratos de logs públicos: 7/7 passaram")
+
+# Contratos fictícios para os sinks de `comum.py` e o marcador de modo pensar em `responder.py`.
+import teste_logs_sem_dados_conversa as _teste_logs_privados
+_resultado_privacidade = _unittest.TextTestRunner(verbosity=1).run(
+    _unittest.defaultTestLoader.loadTestsFromTestCase(_teste_logs_privados.LogsSemDadosDaConversa))
+if not _resultado_privacidade.wasSuccessful():
+    sys.exit(1)
+print("contratos de logs sem dados da conversa: 8/8 passaram")
