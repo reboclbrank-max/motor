@@ -248,7 +248,7 @@ def _processar(issue, comentario):
             if A.eh_objetivo(pedido) and A.aguardando_ci(numero,marca,pedido):return ADIADO
         return confirmado
     except Exception as e:
-        log(f"varredura: uma conversa falhou ({type(e).__name__}: {str(e)[:120]})")
+        log(linha_de_bloqueio("varredura", e))
         return False
 
 
@@ -290,12 +290,23 @@ def eh_pausa_por_revisao(e):
 
 
 def linha_de_bloqueio(nome, e):
-    """Linha de log do log PÚBLICO: motivo curto, sem segredo e sem dado privado."""
-    if not eh_pausa_por_revisao(e):
-        # Erro de verdade: só a classe, nunca o texto (pode carregar dado privado).
-        return f'{nome} indisponível: {type(e).__name__}'
-    texto = SEGREDO.sub('[omitido]', str(e)).strip()
-    return f'{nome} pausada por revisão: {(texto[:120] or "sem motivo declarado")}'
+    """Linha de log público: mensagem só aparece se for razão fixa aprovada."""
+    if eh_pausa_por_revisao(e):
+        bruto = str(e or "")
+        if not bruto.strip():
+            detalhe = "sem motivo declarado"
+        elif re.search(r'ghp_[A-Za-z0-9]{15,}|sk-[A-Za-z0-9]{15,}|github_pat_[A-Za-z0-9_]{20,}', bruto):
+            # Mostra que havia texto de motivo, sem ecoar o valor nem o contexto ao redor.
+            detalhe = "[omitido]"
+        elif bruto == "Worker mudou; agenda aguarda revisão do pin, sem efeitos.":
+            # Motivo fixo, conhecido e operacionalmente útil; demais textos podem vir do modelo,
+            # de checkpoint privado ou de uma exceção remota, então não são publicados.
+            detalhe = bruto
+        else:
+            detalhe = "motivo privado omitido"
+        return f'{nome} pausada por revisão: {detalhe[:120]}'
+    # Erro de verdade: somente classe, nunca a mensagem potencialmente sensível.
+    return f'{nome} indisponível: {type(e).__name__}'
 
 
 def acordar_de_novo(motivo="fila"):
@@ -312,7 +323,7 @@ def acordar_de_novo(motivo="fila"):
         log(f"cadeia: outra rodada pedida ({motivo})")
         return True
     except Exception as e:  # noqa: BLE001
-        log(f"cadeia: não consegui pedir outra rodada ({type(e).__name__}: {str(e)[:120]})")
+        log(linha_de_bloqueio("cadeia: não consegui pedir outra rodada", e))
         return False
 
 
