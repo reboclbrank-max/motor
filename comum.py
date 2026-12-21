@@ -254,15 +254,15 @@ def gh(metodo, caminho, corpo=None):
                 texto = r.read().decode("utf-8")
                 return json.loads(texto) if texto else None
         except urllib.error.HTTPError as e:
-            detalhe = sem_segredo(e.read().decode("utf-8", "replace"))
-            # 403 do limite secundário e 5xx são transitórios; 401/404 não são e sobem na hora.
+            # Não ecoar rota nem corpo: a rota pode conter IDs privados e o body pode conter
+            # dados arbitrários. Status basta para diagnóstico e para a política de retry.
             if ultima or e.code not in (403, 429, 500, 502, 503, 504):
-                raise RuntimeError(f"GitHub API {metodo} {caminho} → HTTP {e.code}: {detalhe}") from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException):
+                raise RuntimeError(f"GitHub API {metodo} → HTTP {e.code}") from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as e:
             # Uma queda de conexão no meio da leitura (RemoteDisconnected/IncompleteRead) NÃO é
             # URLError e antes matava o turno inteiro. Agora três tentativas curtas, e só então sobe.
             if ultima:
-                raise
+                raise RuntimeError(f"GitHub API {metodo}: transporte indisponível ({type(e).__name__})") from None
         time.sleep(min(2.0, 0.4 * (2 ** indice)))
 
 
@@ -292,7 +292,7 @@ def comentario_com_id(numero, texto, autor=None):
         r = comentar(numero, texto, autor=autor)
         return (r or {}).get("id") if isinstance(r, dict) else None
     except Exception as e:  # noqa: BLE001
-        log(f"comentário: não consegui publicar ({type(e).__name__}: {str(e)[:100]})")
+        log(f"comentário: não consegui publicar ({resumo_erro_publico(e)})")
         return None
 
 
@@ -305,7 +305,7 @@ def editar_comentario(comment_id, texto, autor=None):
         gh("PATCH", f"/repos/{REPO}/issues/comments/{comment_id}", {"body": corpo})
         return True
     except Exception as e:  # noqa: BLE001
-        log(f"comentário: não consegui editar o aviso ({type(e).__name__}: {str(e)[:100]})")
+        log(f"comentário: não consegui editar o aviso ({resumo_erro_publico(e)})")
         return False
 
 
@@ -360,7 +360,7 @@ def ler_remoto(caminho, padrao=""):
         if isinstance(info, dict) and info.get("content"):
             return base64.b64decode(info["content"]).decode("utf-8").strip()
     except Exception as e:
-        log(f"leitura remota falhou ({caminho}): {e}")
+        log(f"leitura remota falhou ([caminho omitido]): {resumo_erro_publico(e)}")
     return padrao
 
 
@@ -377,7 +377,7 @@ def ler_de(repo, caminho, padrao=""):
         if isinstance(info, dict) and info.get("content"):
             return base64.b64decode(info["content"]).decode("utf-8")
     except Exception as e:
-        log(f"leitura de {repo}/{caminho} falhou: {e}")
+        log(f"leitura de [repositório/caminho omitidos] falhou: {resumo_erro_publico(e)}")
     return padrao
 
 
@@ -395,7 +395,7 @@ def _gravar_local_memoria(caminho, conteudo, estrito=False):
             with open(caminho, "w", encoding="utf-8") as f:
                 f.write(conteudo)
     except Exception as e:
-        log(f"espelho local de {caminho} não gravou: {type(e).__name__}")
+        log(f"espelho local de [caminho omitido] não gravou: {type(e).__name__}")
         if estrito:
             raise
 
@@ -581,7 +581,7 @@ def snapshot_wayback(url):
                 return f"https://web.archive.org/web/{carimbo}/{original}", carimbo
             break  # respondeu (mesmo sem snapshot) — não insiste
         except Exception as e:
-            log(f"wayback cdx tentativa {tentativa+1}: {str(e)[:80]}")
+            log(f"wayback cdx tentativa {tentativa+1}: {resumo_erro_publico(e)}")
             if tentativa == 0:
                 time.sleep(2)
     # 2ª escolha: API "available"
@@ -594,7 +594,7 @@ def snapshot_wayback(url):
             if achado.get("url"):
                 return achado["url"], achado.get("timestamp", "")
         except Exception as e:
-            log(f"wayback available: {str(e)[:80]}")
+            log(f"wayback available: {resumo_erro_publico(e)}")
     return None, None
 
 
@@ -615,7 +615,7 @@ def _ler_via_wayback(url, limite_texto=6000):
             return None, carimbo
         return (titulo, corpo[:limite_texto]), carimbo
     except Exception as e:
-        log(f"wayback leitura: {str(e)[:80]}")
+        log(f"wayback leitura: {resumo_erro_publico(e)}")
         return None, carimbo
 
 
@@ -650,7 +650,7 @@ def abrir_url(url, limite_texto=6000):
         except URLPublicaNegada:
             return "", "Redirecionamento bloqueado: destino interno, inválido ou com credencial."
         except Exception as e:
-            log(f"abrir direto: {str(e)[:80]} — tentando o leitor de páginas")
+            log(f"abrir direto: {resumo_erro_publico(e)} — tentando o leitor de páginas")
 
     # 2) leitor de páginas (HTML, PDF e anti-robô)
     for tentativa in (1, 2):
@@ -659,7 +659,7 @@ def abrir_url(url, limite_texto=6000):
             if texto:
                 return "", "📖 (lido pelo leitor de páginas)\n" + texto
         except Exception as e:
-            log(f"leitor de páginas tentativa {tentativa}: {str(e)[:80]}")
+            log(f"leitor de páginas tentativa {tentativa}: {resumo_erro_publico(e)}")
             if tentativa == 1:
                 time.sleep(3)
 
@@ -822,7 +822,7 @@ def guardar_busca(termo, resultados, fonte):
         escrever_remoto(ARQ_CACHE, json.dumps(cache, ensure_ascii=False, indent=1) + "\n",
                         f"banco: guardando busca '{chave[:40]}'")
     except Exception as e:
-        log(f"cache de busca: {e}")
+        log(f"cache de busca: {resumo_erro_publico(e)}")
 
 
 def _busca_ddg_instant(consulta, quantos):
@@ -900,7 +900,7 @@ def _busca_arxiv(consulta, quantos):
             if titulo:
                 achados.append({"titulo": titulo[:150], "url": link, "resumo": ("arXiv · " + resumo[:220])})
     except Exception as e:
-        log(f"arxiv parse: {str(e)[:80]}")
+        log(f"arxiv parse: {resumo_erro_publico(e)}")
     return achados
 
 
@@ -924,14 +924,14 @@ def buscar_web(consulta, quantos=6):
             guardar_busca(consulta, resultados, "DuckDuckGo")
             return resultados, "DuckDuckGo"
     except Exception as e:
-        log(f"busca via DuckDuckGo falhou: {e}")
+        log(f"busca via DuckDuckGo falhou: {resumo_erro_publico(e)}")
     try:
         resultados_leitor = _busca_ddg_leitor(consulta, quantos)
         if resultados_leitor:
             guardar_busca(consulta, resultados_leitor, "DuckDuckGo (via leitor)")
             return resultados_leitor, "DuckDuckGo (via leitor)"
     except Exception as e:
-        log(f"busca via leitor falhou: {e}")
+        log(f"busca via leitor falhou: {resumo_erro_publico(e)}")
     resultados, usadas, vistos = [], [], set()
     fontes = (("Google Notícias", _busca_google_news),
               ("Bing Notícias", _busca_bing_news),
@@ -946,7 +946,7 @@ def buscar_web(consulta, quantos=6):
         try:
             achados = funcao(consulta, 2)
         except Exception as e:
-            log(f"busca via {nome} falhou: {e}")
+            log(f"busca via {nome} falhou: {resumo_erro_publico(e)}")
             continue
         for x in achados:
             if x["url"] in vistos:
@@ -1019,11 +1019,11 @@ def ferramenta_clima(argumento):
     try:
         return _clima_wttr(cidade)
     except Exception as e:
-        log(f"clima wttr.in falhou ({str(e)[:80]}) — tentando Open-Meteo")
+        log(f"clima wttr.in falhou ({resumo_erro_publico(e)}) — tentando Open-Meteo")
         try:
             return _clima_openmeteo(cidade)
         except Exception as e2:
-            raise RuntimeError(f"os dois serviços de clima falharam: {str(e)[:60]} / {str(e2)[:60]}")
+            raise RuntimeError(f"os dois serviços de clima falharam: {resumo_erro_publico(e)} / {resumo_erro_publico(e2)}")
 
 
 def _clima_wttr(cidade):
@@ -1069,7 +1069,7 @@ def ferramenta_cambio(argumento):
                     f"  • R$ {_br(brl)}" + (f"\n  • US$ {_br(usd)}" if usd else "") +
                     f"\n  • 24h: {variacao:+.1f}% (CoinGecko)")
         except Exception as e:
-            log(f"cripto coingecko falhou: {str(e)[:70]}")
+            log(f"cripto coingecko falhou: {resumo_erro_publico(e)}")
             return f"Não consegui a cotação de {moeda} agora."
     try:
         url = f"https://open.er-api.com/v6/latest/{urllib.parse.quote(moeda)}"
@@ -1084,7 +1084,7 @@ def ferramenta_cambio(argumento):
                 linhas.append(f"  • {alvo}: {taxas[alvo]:.4f}")
         return "\n".join(linhas)
     except Exception as e:
-        log(f"câmbio er-api falhou ({str(e)[:70]}) — tentando Frankfurter")
+        log(f"câmbio er-api falhou ({resumo_erro_publico(e)}) — tentando Frankfurter")
     # reserva: Frankfurter (sem chave)
     bruto, _, _ = _buscar_bytes(
         f"https://api.frankfurter.app/latest?from={urllib.parse.quote(moeda)}&to=BRL,USD,EUR",
@@ -1183,7 +1183,7 @@ def ferramenta_imagem(argumento):
                         f"\n\n![{prompt}]({url}){nota}\n\nLink direto: {url}")
             ultimo_problema = f"resposta inesperada ({tipo}, {len(bruto)} bytes)"
         except Exception as e:
-            ultimo_problema = str(e)[:80]
+            ultimo_problema = resumo_erro_publico(e)
         log(f"imagem {modelo} tentativa {tentativa+1}: {ultimo_problema}")
         if tentativa < len(variacoes) - 1:
             time.sleep(15)
@@ -1213,7 +1213,7 @@ def ferramenta_olhar(argumento):
         with open(caminho, "wb") as f:
             f.write(bruto)
     except Exception as e:
-        return f"Não consegui baixar a imagem ({str(e)[:80]})."
+        return f"Não consegui baixar a imagem ({resumo_erro_publico(e)})."
     partes = []
     try:
         import subprocess as _sub
@@ -1233,7 +1233,7 @@ def ferramenta_olhar(argumento):
                 _Image.open(caminho).convert("RGB"))[0]["generated_text"].strip()
             partes.append("👁️ Cena: " + legenda)
         except Exception as e:
-            log(f"olhos: cena falhou ({str(e)[:80]})")
+            log(f"olhos: cena falhou ({resumo_erro_publico(e)})")
         try:
             import pytesseract
             texto_img = re.sub(r"\s+", " ", pytesseract.image_to_string(
@@ -1241,9 +1241,9 @@ def ferramenta_olhar(argumento):
             if texto_img:
                 partes.append("📝 Texto na imagem: " + texto_img[:800])
         except Exception as e:
-            log(f"olhos: OCR falhou ({str(e)[:60]})")
+            log(f"olhos: OCR falhou ({resumo_erro_publico(e)})")
     except Exception as e:
-        return f"Meus olhos falharam agora ({str(e)[:80]}). Tente de novo em instantes."
+        return f"Meus olhos falharam agora ({resumo_erro_publico(e)}). Tente de novo em instantes."
     if not partes:
         return "Baixei a imagem, mas não consegui descrever agora — tente de novo em instantes."
     return "\n".join(partes) + "\n\n_(olhos locais: a 1ª vez demora alguns minutos; depois fica rápido)_"
@@ -1319,7 +1319,7 @@ def ferramenta_verificar(argumento):
         return (f"{url} → HTTP {e.code} em {int((time.time()-t0)*1000)}ms"
                 + ("\n_(se quiser, veja a última versão que funcionou: `arquivo: " + url + "`)_" if e.code >= 400 else ""))
     except Exception as e:
-        return (f"{url} → sem resposta ({str(e)[:80]})\n"
+        return (f"{url} → sem resposta ({resumo_erro_publico(e)})\n"
                 f"_(se quiser, veja a última versão que funcionou: `arquivo: {url}`)_")
 
 
@@ -1403,7 +1403,7 @@ def banco_atualizar_se_preciso(minutos=45):
         banco.atualizar(origem="comando")
         return True
     except Exception as e:
-        log(f"banco: atualização sob demanda falhou ({e})")
+        log(f"banco: atualização sob demanda falhou ({resumo_erro_publico(e)})")
         return False
 
 
@@ -1564,7 +1564,7 @@ def _busca_ddg_leitor(consulta, quantos):
                 return itens
         except Exception as e:
             ultimo = e
-            log(f"ddg-lite via {nome} falhou: {str(e)[:80]}")
+            log(f"ddg-lite via {nome} falhou: {resumo_erro_publico(e)}")
     raise ultimo or RuntimeError("ddg-lite sem resultados")
 
 
@@ -1610,7 +1610,7 @@ def ferramenta_traduzir(argumento):
                 continue
             raise RuntimeError(str(d.get("responseDetails"))[:60])
         except Exception as e:
-            log(f"tradução mymemory falhou ({str(e)[:60]}) — google gtx de reserva")
+            log(f"tradução mymemory falhou ({resumo_erro_publico(e)}) — google gtx de reserva")
             url = ("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=" +
                    alvo + "&dt=t&q=" + urllib.parse.quote(pedaco))
             br, _, _ = _buscar_bytes(url, {"User-Agent": UA_NAVEGADOR}, limite=200000, timeout=20)
@@ -1655,7 +1655,7 @@ def ferramenta_foto(argumento):
         br, _, _ = _buscar_bytes(url, {"User-Agent": UA_BOT}, limite=300000, timeout=20)
         resultados = json.loads(br.decode("utf-8", "replace")).get("results", [])
     except Exception as e:
-        return f"Não consegui buscar fotos agora ({str(e)[:60]})."
+        return f"Não consegui buscar fotos agora ({resumo_erro_publico(e)})."
     if not resultados:
         return f'Sem fotos livres para "{termo}" (busco só em acervos com licença aberta).'
     linhas = [f'📷 Fotos reais para "{termo}" (licença livre):']
@@ -1712,8 +1712,8 @@ def ferramenta_email(argumento):
             servidor.login(EMAIL_ENDERECO, EMAIL_SENHA_APP)
             servidor.sendmail(EMAIL_ENDERECO, [EMAIL_PARA], msg.as_string())
     except Exception as e:
-        log(f"email enviar falhou: {str(e)[:90]}")
-        return f"Não consegui enviar o e-mail agora ({str(e)[:80]})."
+        log(f"email enviar falhou: {resumo_erro_publico(e)}")
+        return f"Não consegui enviar o e-mail agora ({resumo_erro_publico(e)})."
     return f"📧 E-mail enviado para {EMAIL_PARA} — assunto: {assunto}"
 
 
@@ -1764,8 +1764,8 @@ def ferramenta_caixa(argumento):
                 linhas.append(f"\n✉️ {assunto}\n  De: {de} · {data}\n  {corpo_txt}")
             return "\n".join(linhas)[:6000]
     except Exception as e:
-        log(f"caixa ler falhou: {str(e)[:90]}")
-        return f"Não consegui ler a caixa agora ({str(e)[:80]})."
+        log(f"caixa ler falhou: {resumo_erro_publico(e)}")
+        return f"Não consegui ler a caixa agora ({resumo_erro_publico(e)})."
 
 
 ARQ_LICOES = "MEMORIA/licoes.md"
@@ -1817,7 +1817,7 @@ def _gravar_licao(texto):
         log("lição nova gravada: " + linha[:60])
         return True
     except Exception as e:
-        log(f"lição falhou: {str(e)[:80]}")
+        log(f"lição falhou: {resumo_erro_publico(e)}")
         return False
 
 
@@ -1934,7 +1934,7 @@ def resumir_memoria(escrever=True):
         texto, motor, _err = chamar_llm([{"role": "user", "content": pedido}],
                                         "Você resume registros com fidelidade absoluta, em português do Brasil.")
     except Exception as e:
-        log(f"resumo: motor falhou ({str(e)[:90]}) — montando resumo fiel dos registros")
+        log(f"resumo: motor falhou ({resumo_erro_publico(e)}) — montando resumo fiel dos registros")
     if not texto:
         motor = "montado dos registros (sem motor)"
         partes = [f"• Conversas registradas (diário): {len(ultimas)} linha(s) recentes"]
@@ -1958,7 +1958,7 @@ def resumir_memoria(escrever=True):
         try:
             escrever_remoto(ARQ_RESUMO, conteudo, "memoria: panorama geral atualizado")
         except Exception as e:
-            log(f"resumo: falha ao gravar ({e})")
+            log(f"resumo: falha ao gravar ({resumo_erro_publico(e)})")
     return conteudo
 
 
@@ -1980,7 +1980,7 @@ def backup_memoria(dias_guardados=21):
         escrever_remoto(destino, json.dumps(pacote, ensure_ascii=False, indent=1) + "\n",
                         f"backup: memória de {agora().strftime('%d/%m/%Y')}")
     except Exception as e:
-        log(f"backup: falha ao gravar ({e})")
+        log(f"backup: falha ao gravar ({resumo_erro_publico(e)})")
         return False
     # poda os backups antigos
     try:
@@ -1998,7 +1998,7 @@ def backup_memoria(dias_guardados=21):
             except Exception:
                 continue
     except Exception as e:
-        log(f"backup: poda ({e})")
+        log(f"backup: poda ({resumo_erro_publico(e)})")
     return True
 
 
@@ -2044,7 +2044,7 @@ def ferramenta_placar():
             linhas.append(f"**🔔 Avisos ativos:** {n_avisos} · **⏰ Lembretes:** {n_lembretes} "
                           "— veja tudo com `avisos:`")
     except Exception as e:
-        log(f"placar avisos: {str(e)[:100]}")
+        log(f"placar avisos: {resumo_erro_publico(e)}")
     return "\n".join(linhas)
 
 
@@ -2170,7 +2170,7 @@ def ler_avisos():
                         base[chave] = []
                 return base
     except Exception as e:
-        log(f"avisos: leitura falhou ({str(e)[:120]})")
+        log(f"avisos: leitura falhou ({resumo_erro_publico(e)})")
     return _avisos_vazio()
 
 
@@ -2201,7 +2201,7 @@ def salvar_avisos(dados, mensagem="avisos: atualizado", merge=True):
                     l["feito"] = True
                     l["feito_em"] = r.get("feito_em")
         except Exception as e:
-            log(f"avisos: junção antes de gravar falhou ({str(e)[:100]})")
+            log(f"avisos: junção antes de gravar falhou ({resumo_erro_publico(e)})")
     dados["atualizado"] = agora().isoformat(timespec="seconds")
     return escrever_remoto(ARQ_AVISOS, json.dumps(dados, ensure_ascii=False, indent=1), mensagem)
 
@@ -2249,7 +2249,7 @@ def _ja_avisado_recente(titulo, minutos=90):
             if (i.get("title") or "")[:240] == alvo:
                 return i.get("number")
     except Exception as e:
-        log(f"notificar: conferência de duplicata falhou ({str(e)[:100]})")
+        log(f"notificar: conferência de duplicata falhou ({resumo_erro_publico(e)})")
     return None
 
 
@@ -2269,7 +2269,7 @@ def _reclamar_aviso(titulo, janela_min=15):
     except RuntimeError as e:
         if "422" in str(e) or "409" in str(e):
             return False
-        log(f"trava de aviso: falhou ({str(e)[:120]})")
+        log(f"trava de aviso: falhou ({resumo_erro_publico(e)})")
         return None
 
 
@@ -2295,7 +2295,7 @@ def limpar_travas_antigas(dias=1):
             log(f"travas: {apagados} arquivo(s) antigo(s) apagados")
         return apagados
     except Exception as e:
-        log(f"travas: limpeza falhou ({str(e)[:100]})")
+        log(f"travas: limpeza falhou ({resumo_erro_publico(e)})")
         return 0
 
 
@@ -2328,7 +2328,7 @@ def notificar(titulo, texto, dados=None, tipo="aviso", dedupe_min=90):
                    {"title": f"🔔 {titulo}"[:240], "body": corpo, "labels": ["aviso"]})
         canais.append(f"conversa #{issue.get('number')}")
     except Exception as e:
-        log(f"notificar (conversa): falhou ({str(e)[:150]})")
+        log(f"notificar (conversa): falhou ({resumo_erro_publico(e)})")
     if TELEGRAM_TOKEN and TELEGRAM_CHAT:
         try:
             envio = json.dumps({"chat_id": TELEGRAM_CHAT, "text": f"🔔 {titulo}\n\n{texto}"[:4000],
@@ -2340,7 +2340,7 @@ def notificar(titulo, texto, dados=None, tipo="aviso", dedupe_min=90):
                 if r.status == 200:
                     canais.append("Telegram")
         except Exception as e:
-            log("notificar (telegram): falhou (" + str(e).replace(TELEGRAM_TOKEN, "***")[:120] + ")")
+            log("notificar (telegram): falhou (" + resumo_erro_publico(e) + ")")
     registro = {"quando": agora().isoformat(timespec="seconds"), "titulo": titulo,
                 "texto": texto[:700], "canais": canais, "tipo": tipo}
     try:
@@ -2353,7 +2353,7 @@ def notificar(titulo, texto, dados=None, tipo="aviso", dedupe_min=90):
             d["historico"] = d["historico"][-MAX_HIST_AVISOS:]
             salvar_avisos(d, f"aviso: {titulo[:50]}")
     except Exception as e:
-        log(f"notificar (histórico): falhou ({str(e)[:120]})")
+        log(f"notificar (histórico): falhou ({resumo_erro_publico(e)})")
     return canais
 
 
@@ -2371,7 +2371,7 @@ def cambio_numeros(moeda="USD"):
             return {"BRL": t.get("BRL"), "USD": t.get("USD"), "EUR": t.get("EUR"),
                     "fonte": "open.er-api.com", "quando": d.get("time_last_update_utc")}
     except Exception as e:
-        log(f"cambio_numeros er-api falhou ({str(e)[:70]})")
+        log(f"cambio_numeros er-api falhou ({resumo_erro_publico(e)})")
     bruto, _, _ = _buscar_bytes(f"https://api.frankfurter.app/latest?from={urllib.parse.quote(moeda)}&to=BRL,USD,EUR",
                                 {"User-Agent": UA_BOT}, limite=120000, timeout=20)
     d = json.loads(bruto.decode("utf-8", "replace"))
@@ -2670,7 +2670,7 @@ def _av_metrica(a):
     try:
         atual = _metrica_atual_itch(jogo, metrica)
     except Exception as e:
-        return False, None, str(e)[:140]
+        return False, None, resumo_erro_publico(e)
     if atual is None:
         return False, None, "métrica sem valor"
     ok = (atual >= alvo) if op == "acima" else (atual <= alvo)
@@ -2720,7 +2720,7 @@ def checar_avisos(incluir_paginas=True, incluir_noticias=True):
         try:
             disparou, detalhe, erro = _avaliar_aviso(a, banco)
         except Exception as e:
-            disparou, detalhe, erro = False, None, f"{type(e).__name__}: {str(e)[:120]}"
+            disparou, detalhe, erro = False, None, f"{type(e).__name__}: {resumo_erro_publico(e)}"
         if tipo == "pagina":
             sujo = True
         if erro:
@@ -2742,13 +2742,13 @@ def checar_avisos(incluir_paginas=True, incluir_noticias=True):
                     salvar_avisos(dados, f"aviso disparado: {str(a.get('titulo'))[:50]}")
                     sujo = False   # já ficou gravado antes de avisar (fecha a corrida)
                 except Exception as e:
-                    log(f"avisos: não consegui gravar o disparo antes de avisar ({str(e)[:100]})")
+                    log(f"avisos: não consegui gravar o disparo antes de avisar ({resumo_erro_publico(e)})")
                     sujo = True
                 canais = []
                 try:
                     canais = notificar(a.get("titulo", "Aviso"), detalhe or "condição atingida", dados=dados)
                 except Exception as e:
-                    log(f"avisos: falha ao notificar ({str(e)[:120]})")
+                    log(f"avisos: falha ao notificar ({resumo_erro_publico(e)})")
                 sujo = True   # histórico do aviso também precisa ficar gravado
                 log(f"aviso disparado: {a.get('titulo')} → {canais}")
             elif a.get("estado") != "disparado":
@@ -2775,7 +2775,7 @@ def checar_avisos_rapido():
             resumo.update({k: r.get(k, resumo.get(k)) for k in ("disparados", "erros", "ativos")})
         resumo["lembretes"] = checar_lembretes(dados)
     except Exception as e:
-        log(f"avisos rápidos: falhou ({str(e)[:120]})")
+        log(f"avisos rápidos: falhou ({resumo_erro_publico(e)})")
     return resumo
 
 
@@ -3029,7 +3029,7 @@ def checar_lembretes(dados=None):
                       dados=dados, tipo="lembrete")
             avisados.append(l["texto"])
         except Exception as e:
-            log(f"lembrete: falha ao avisar ({str(e)[:120]})")
+            log(f"lembrete: falha ao avisar ({resumo_erro_publico(e)})")
     if sujo:
         salvar_avisos(dados, "lembretes: verificados")
     return avisados
@@ -3106,7 +3106,7 @@ def _ferramenta_testar(argo):
     except urllib.error.HTTPError as e:
         return f"MORTO ({modelo}): HTTP {e.code}"
     except Exception as e:
-        return f"MORTO ({modelo}): {str(e)[:60]}"
+        return f"MORTO ({modelo}): {resumo_erro_publico(e)}"
 
 
 def _ferramenta_plantar(argo):
@@ -3231,7 +3231,7 @@ def _ferramenta_espiar(argo):
         pedaco = bruto[:1500]
         return f"👀 {repo}/{caminho} ({len(bruto)} chars):\n{pedaco}" + ("…" if len(bruto) > 1500 else "")
     except Exception as e:
-        return f"não consegui ler {alvo}: {str(e)[:120]}"
+        return f"não consegui ler {alvo}: {resumo_erro_publico(e)}"
 
 
 def _ferramenta_ghsearch(argo):
@@ -3488,7 +3488,7 @@ def detalhe_da_tentativa(exc=None, texto=None):
         _c = codigo_http(exc)
         if _c:
             return f"HTTP {_c}"
-        return f"{type(exc).__name__}: {str(exc)[:80]}"
+        return resumo_erro_publico(exc)
     if texto is not None:
         return "" if str(texto).strip() else "resposta vazia"
     return ""
@@ -3617,10 +3617,11 @@ def _recusa_sem_rota(sem_aprovacao, motivo_local="", tentados=None, ultimo_erro=
             "recebeu o pedido nem que alguma respondeu.")
         # não repetir o que o resumo já disse (o código HTTP, ou o mesmo texto de erro)
         _cod_u = codigo_http(ultimo_erro) if ultimo_erro is not None else None
+        _resumo_ultimo = resumo_erro_publico(ultimo_erro) if ultimo_erro is not None else ""
         _repetido = bool(_cod_u and f"HTTP {_cod_u}" in resumo) or \
-            bool(ultimo_erro is not None and str(ultimo_erro)[:40] in resumo)
+            bool(_resumo_ultimo and _resumo_ultimo in resumo)
         motivo = ("" if (ultimo_erro is None or _repetido)
-                  else f" Último erro: {str(ultimo_erro)[:160]}.")
+                  else f" Último erro: {_resumo_ultimo}.")
         fecho = _o_que_posso_afirmar(tentativas) or (
             "O que posso afirmar: houve tentativa de chamada a essas rotas; sem o desfecho "
             "registrado, não afirmo entrega nem ausência de entrega.")
@@ -3909,7 +3910,7 @@ def modelos_gemini(chave, base="https://generativelanguage.googleapis.com"):
             if nome:
                 encontrados.append(nome)
     except Exception as e:
-        log(f"gemini: não consegui listar modelos ({str(e)[:60]})")
+        log(f"gemini: não consegui listar modelos ({resumo_erro_publico(e)})")
     # flash primeiro (rápido e barato), depois pro; nomes mais curtos antes dos datados
     encontrados.sort(key=lambda n: (0 if "flash" in n else (1 if "pro" in n else 2),
                                     len(n), n))
@@ -4041,7 +4042,7 @@ def _chamar_provedor(p, mensagens, system):
             return _chamar_openai(p, mensagens, system, modelo=modelo)
         except Exception as e:
             ultimo_erro = e
-            log(f"modelo {modelo} falhou: {str(e)[:80]}")
+            log(f"modelo {modelo} falhou: {resumo_erro_publico(e)}")
     raise ultimo_erro or RuntimeError("nenhum modelo respondeu")
 
 
@@ -4088,7 +4089,7 @@ def _chamar_llm7(p, mensagens, system):
             return _chamar_llm7_modelo(p, mensagens, system, modelo)
         except Exception as e:
             ultimo_erro = e
-            log(f"llm7 {modelo} falhou: {str(e)[:90]}")
+            log(f"llm7 {modelo} falhou: {resumo_erro_publico(e)}")
     raise ultimo_erro or RuntimeError("LLM7 não respondeu")
 
 
@@ -4129,7 +4130,7 @@ def salvar_diagnostico(d):
     try:
         escrever_remoto(ARQ_DIAG, json.dumps(d, ensure_ascii=False, indent=1), "diagnostico: atualizado")
     except Exception as e:
-        log(f"não consegui salvar diagnóstico: {e}")
+        log(f"não consegui salvar diagnóstico: {resumo_erro_publico(e)}")
 
 
 def marcar_uso(d, provedor_id):
@@ -4196,7 +4197,7 @@ def estado_do_arquivo(caminho):
     try:
         info = gh("GET", f"/repos/{REPO}/contents/{caminho}")
     except RuntimeError as e:
-        if "→ HTTP 404:" in str(e):
+        if "→ HTTP 404" in str(e):
             return "nao_encontrado"
         return "indisponivel"
     except Exception:
@@ -4891,7 +4892,7 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
         import rodizio as _rod
         ordenados = _rod.ordenar(ordenados)
     except Exception as e:
-        log(f"rodízio não aplicado ({str(e)[:80]})")
+        log(f"rodízio não aplicado ({resumo_erro_publico(e)})")
     if diag.get("ultimo_provedor"):
         ordenados.sort(key=lambda p: 0 if p["id"] == diag["ultimo_provedor"] else 1)
     # NOTA MEDIDA manda na qualidade: motor que acerta mais responde primeiro. Vem depois
@@ -4978,14 +4979,14 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
                 tentativas.append({"nome": p.get("nome") or p.get("id"),
                                    "desfecho": desfecho_da_tentativa(e, None),
                                    "detalhe": detalhe_da_tentativa(e, None)})
-                log(f"motor {p['id']} falhou (passada {passada+1}, {ms} ms): {str(e)[:150]}")
+                log(f"motor {p['id']} falhou (passada {passada+1}, {ms} ms): {resumo_erro_publico(e)}")
                 try:
                     import rodizio as _rod
                     _rod.marcar_uso(p["id"], e)
                 except Exception:
                     pass
                 antigo = estados.get(p["id"], {})
-                _novo = {"ok": False, "testado": agora_iso, "erro": str(e)[:200],
+                _novo = {"ok": False, "testado": agora_iso, "erro": resumo_erro_publico(e),
                          "ms_ultimo": ms, "ok_total": int(antigo.get("ok_total") or 0),
                          "falhas_total": int(antigo.get("falhas_total") or 0) + 1}
                 for _campo in ("cerebro", "acertos_cerebro", "testes_cerebro"):
@@ -4993,7 +4994,7 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
                         _novo[_campo] = antigo[_campo]
                 estados[p["id"]] = _novo
         diag["provedores"] = estados
-        diag["ultima_falha"] = {"quando": agora_iso, "erro": str(ultimo_erro)[:300]}
+        diag["ultima_falha"] = {"quando": agora_iso, "erro": resumo_erro_publico(ultimo_erro)}
         salvar_diagnostico(diag)
     if reserva_recusa:
         log("todos os motores disponíveis se recusaram; devolvendo a resposta menos bloqueada")
@@ -5048,14 +5049,14 @@ def chamar_llm(mensagens, system=None, forcar_teste=False, preferir=None, exclui
             log(f"motor local não respondeu: {_padrao or 'sem texto utilizável'}")
             log("motor local: nada foi publicado no lugar (o prompt não volta para o dono)")
     except Exception as e:
-        log(f"motor local indisponível: {str(e)[:100]}")
+        log(f"motor local indisponível: {resumo_erro_publico(e)}")
     if sem_aprovacao or tentados:
         return None, None, _recusa_sem_rota(sem_aprovacao, "Motor local não respondeu.",
                                             tentados=tentados, ultimo_erro=ultimo_erro,
                                             tentativas=tentativas)
     if ultimo_erro is None:
         return None, None, "nenhum motor configurado"
-    return None, None, str(ultimo_erro)
+    return None, None, resumo_erro_publico(ultimo_erro)
 
 
 # ---------------------------------------------------------------- desafio
@@ -5121,7 +5122,7 @@ def provar_motor(p, tentativas=2):
                 return True, ms, ""
             melhor = (False, ms, motivo)
         except Exception as e:
-            melhor = (False, int((time.time() - t0) * 1000), str(e)[:120])
+            melhor = (False, int((time.time() - t0) * 1000), resumo_erro_publico(e))
     return melhor
 
 
@@ -5716,7 +5717,7 @@ def responder_com_ferramentas(historico, numero=None, preferir=None, preciso=Fal
                 "content": ("[Lições da sua memória mais relacionadas a esta pergunta — use o que ajudar, "
                             "sem citar esta lista]\n- " + "\n- ".join(relacionadas))}]
     except Exception as e:
-        log(f"memória semântica indisponível: {str(e)[:60]}")
+        log(f"memória semântica indisponível: {resumo_erro_publico(e)}")
     if _precisa_chao(ultima):
         try:
             achados, fonte_chao = buscar_web(ultima[:200], 4)
@@ -5728,7 +5729,7 @@ def responder_com_ferramentas(historico, numero=None, preferir=None, preciso=Fal
                                 "e cite a fonte; se não servir, ignore]\n\n"
                                 + formatar_busca(achados, ultima[:200], fonte_chao)[:2500])}]
         except Exception as e:
-            log(f"chão de fatos falhou: {str(e)[:80]}")
+            log(f"chão de fatos falhou: {resumo_erro_publico(e)}")
     # Contexto recuperado é dado, não uma nova ordem. Rotas de reserva leem a
     # última mensagem user: mantenha o pedido atual depois das injeções auxiliares.
     if ultima:
@@ -5748,7 +5749,7 @@ def responder_com_ferramentas(historico, numero=None, preferir=None, preciso=Fal
         try:
             resultado = executar_ferramenta(tipo, argumento)
         except Exception as e:
-            resultado = f"A ferramenta falhou: {str(e)[:150]}"
+            resultado = f"A ferramenta falhou: {resumo_erro_publico(e)}"
         usos.append(f"{tipo.lower()}: {argumento[:50]}")
         # Prova do turno: a resposta só pode afirmar execução com este resultado por trás.
         registrar_evidencia(tipo, argumento, resultado)
@@ -5773,7 +5774,7 @@ def registrar_diario(entrada):
         acrescentar_memoria(ARQ_DIARIO, entrada,
                             titulo="# Diário do assistente\n\n> Uma linha por interação (automático).")
     except Exception as e:
-        log(f"diário: falha ao registrar ({e})")
+        log(f"diário: falha ao registrar ({resumo_erro_publico(e)})")
 
 
 def resumo_da_conversa(numero, primeiras=12):
@@ -5847,7 +5848,7 @@ def ferramenta_piloto(acao="status"):
                 gh("DELETE", f"/repos/{REPO}/contents/{ARQ_PILOTO_TXT}",
                    {"message": "piloto desligado", "sha": sha})
         except Exception as e:
-            log(f"piloto desligar: {e}")
+            log(f"piloto desligar: {resumo_erro_publico(e)}")
         return "⏹ Piloto automático desligado. Nada mais sai sozinho — só quando você pedir."
     ligado = bool(ler_remoto(ARQ_PILOTO_TXT, "").strip())
     try:
@@ -6178,7 +6179,7 @@ def marcar_ultima_resposta_ruim(numero):
                         f"Manda a mesma pergunta de novo que eu tento com outro motor.")
         return "Não achei uma resposta minha anterior nesta conversa."
     except Exception as e:
-        return f"Não consegui registrar agora: `{str(e)[:150]}`"
+        return f"Não consegui registrar agora: `{resumo_erro_publico(e)}`"
 
 
 RE_VEREDICTO = re.compile(
@@ -6235,7 +6236,7 @@ def fila_respostas_carregar():
     try:
         info = gh("GET", f"/repos/{REPO}/contents/{ARQ_FILA_RESPOSTAS}")
     except RuntimeError as e:
-        if "→ HTTP 404:" in str(e):
+        if "→ HTTP 404" in str(e):
             return []
         raise
     if not isinstance(info, dict) or not isinstance(info.get("content"), str):
