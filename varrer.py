@@ -248,7 +248,7 @@ def _processar(issue, comentario):
             if A.eh_objetivo(pedido) and A.aguardando_ci(numero,marca,pedido):return ADIADO
         return confirmado
     except Exception as e:
-        log(f"varredura: uma conversa falhou ({type(e).__name__}: {str(e)[:120]})")
+        log(linha_de_bloqueio("varredura", e))
         return False
 
 
@@ -291,11 +291,12 @@ def eh_pausa_por_revisao(e):
 
 def linha_de_bloqueio(nome, e):
     """Linha de log do log PÚBLICO: motivo curto, sem segredo e sem dado privado."""
-    if not eh_pausa_por_revisao(e):
-        # Erro de verdade: só a classe, nunca o texto (pode carregar dado privado).
-        return f'{nome} indisponível: {type(e).__name__}'
-    texto = SEGREDO.sub('[omitido]', str(e)).strip()
-    return f'{nome} pausada por revisão: {(texto[:120] or "sem motivo declarado")}'
+    if eh_pausa_por_revisao(e):
+        # Não registrar texto de exceção em log público: pode conter dados privados,
+        # cabeçalhos ou URLs mesmo quando o filtro de credenciais não os reconhece.
+        return f'{nome} pausada por revisão: {type(e).__name__}'
+    # Erro de verdade: somente classe, nunca a mensagem potencialmente sensível.
+    return f'{nome} indisponível: {type(e).__name__}'
 
 
 def acordar_de_novo(motivo="fila"):
@@ -312,7 +313,7 @@ def acordar_de_novo(motivo="fila"):
         log(f"cadeia: outra rodada pedida ({motivo})")
         return True
     except Exception as e:  # noqa: BLE001
-        log(f"cadeia: não consegui pedir outra rodada ({type(e).__name__}: {str(e)[:120]})")
+        log(linha_de_bloqueio("cadeia: não consegui pedir outra rodada", e))
         return False
 
 

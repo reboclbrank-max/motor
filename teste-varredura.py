@@ -237,3 +237,13 @@ if FALHAS:
     print("%d de %d verificações da varredura FALHARAM" % (len(FALHAS), len(CERTOS) + len(FALHAS)))
     sys.exit(1)
 print("%d/%d verificações da varredura passaram" % (len(CERTOS), len(CERTOS)))
+
+# Contratos contra vazamento de mensagens de exceção no log público.
+# São fixtures sintéticas; a suíte não toca GitHub nem rede.
+import unittest as _unittest
+import teste_logs_publicos_varrer as _teste_logs
+_resultado_logs = _unittest.TextTestRunner(verbosity=1).run(
+    _unittest.defaultTestLoader.loadTestsFromTestCase(_teste_logs.LogsPublicosTests))
+if not _resultado_logs.wasSuccessful():
+    sys.exit(1)
+print("contratos de logs públicos: 7/7 passaram")
