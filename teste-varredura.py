@@ -254,4 +254,4 @@ _resultado_privacidade = _unittest.TextTestRunner(verbosity=1).run(
     _unittest.defaultTestLoader.loadTestsFromTestCase(_teste_logs_privados.LogsSemDadosDaConversa))
 if not _resultado_privacidade.wasSuccessful():
     sys.exit(1)
-print("contratos de logs sem dados da conversa: 8/8 passaram")
+print("contratos de logs sem dados da conversa: 13/13 passaram")

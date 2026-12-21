@@ -7,6 +7,11 @@ import pathlib
 import re
 import time
 import unittest
+import urllib.error
+import urllib.request
+import http
+import io
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).parent
 COMMON_SOURCE = (ROOT / "comum.py").read_text(encoding="utf-8")
@@ -26,11 +31,15 @@ def common_ns(**extra):
           "ARQ_PLACAR": "MEMORIA/placar-ficticio.json",
           "ARQ_RESPOSTAS": "MEMORIA/cache-ficticio.json",
           "MAX_RESPOSTAS_CACHE": 10, "REPO": "repositorio-ficticio",
+          "MARCA_DO_ROBO": "<!--robo:",
           "log": lambda *args: None}
     ns.update(extra)
+    segredo_node = next(n for n in COMMON_TREE.body if isinstance(n, ast.Assign)
+                        and any(isinstance(t, ast.Name) and t.id == "SEGREDO" for t in n.targets))
+    exec(compile(ast.Module(body=[segredo_node], type_ignores=[]), "production-source.py", "exec"), ns)
     load_functions(COMMON_TREE, COMMON_SOURCE,
-                   ["resumo_erro_publico", "registrar_placar",
-                    "registrar_resposta_cache", "registrar_conversa"], ns)
+                   ["resumo_erro_publico", "comentario_com_id", "editar_comentario",
+                    "registrar_placar", "registrar_resposta_cache", "registrar_conversa"], ns)
     return ns
 
 
@@ -106,6 +115,61 @@ class LogsSemDadosDaConversa(unittest.TestCase):
         self.assertEqual(writes[0][0], "PUT")
         self.assertIn("issue-987654.md", writes[0][1])
         self.assertIn("pergunta fictícia", base64.b64decode(writes[0][2]["content"]).decode())
+
+    def test_gh_http_error_mantem_status_sem_rota_ou_body(self):
+        ns = common_ns(urllib=urllib, http=http, API="https://api.github.com", GH_TOKEN="TOKEN-FICTICIO")
+        load_functions(COMMON_TREE, COMMON_SOURCE, ["gh"], ns)
+        rota = "https://api.github.com/repos/REPO-FAKE/issues/987654/comments?SENTINEL_QUERY"
+        fake_credential = "ghp_" + "A" * 30
+        erro = urllib.error.HTTPError(rota, 404, "SENTINEL_BODY", {}, io.BytesIO(("SENTINEL_BODY " + fake_credential).encode()))
+        with patch("urllib.request.urlopen", side_effect=erro), patch("time.sleep"):
+            with self.assertRaises(RuntimeError) as capturado:
+                ns["gh"]("GET", "/repos/REPO-FAKE/issues/987654/comments?SENTINEL_QUERY")
+        self.assertEqual(str(capturado.exception), "GitHub API GET → HTTP 404 : [omitido]")
+        for sentinela in ("REPO-FAKE", "987654", "SENTINEL", "comments?"):
+            self.assertNotIn(sentinela, str(capturado.exception))
+
+    def test_gh_transport_error_preserva_classe_sem_host_ou_motivo(self):
+        ns = common_ns(urllib=urllib, http=http, API="https://api.github.com", GH_TOKEN="TOKEN-FICTICIO")
+        load_functions(COMMON_TREE, COMMON_SOURCE, ["gh"], ns)
+        erro = urllib.error.URLError("SENTINEL_HOST_REASON")
+        with patch("urllib.request.urlopen", side_effect=erro), patch("time.sleep"):
+            with self.assertRaises(urllib.error.URLError) as capturado:
+                ns["gh"]("GET", "/repos/REPO-FAKE/contents/private-path")
+        self.assertIn("GitHub API GET: transporte indisponível", str(capturado.exception))
+        self.assertNotIn("SENTINEL", str(capturado.exception))
+        self.assertNotIn("REPO-FAKE", str(capturado.exception))
+
+    def test_retorno_de_excecao_nao_carrega_texto_bruto(self):
+        for node in ast.walk(COMMON_TREE):
+            if not isinstance(node, ast.Return):
+                continue
+            trecho = ast.get_source_segment(COMMON_SOURCE, node) or ""
+            self.assertNotRegex(trecho, r"str\((?:e[0-9]*|ultimo_erro)\)")
+
+    def test_logs_estaticos_nao_interpolam_excecao_ou_rota(self):
+        for node in ast.walk(COMMON_TREE):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "log"):
+                continue
+            trecho = ast.get_source_segment(COMMON_SOURCE, node) or ""
+            self.assertNotRegex(trecho, r"(?:str|repr)\(e[0-9]*\)")
+            self.assertNotRegex(trecho, r"\{e[0-9]*\}")
+            self.assertNotIn("{caminho}", trecho)
+            self.assertNotIn("{repo}", trecho)
+
+    def test_logs_de_comentario_omitem_corpo_rota_e_ids_em_falha(self):
+        logs = []
+        erro = RuntimeError("HTTP 502 /repos/REPO-FAKE/issues/987654/comments/SENTINEL_ROUTE SENTINEL_BODY")
+        ns = common_ns(log=logs.append, REPO="repo-ficticio",
+                       comentar=lambda *a, **k: (_ for _ in ()).throw(erro),
+                       gh=lambda *a, **k: (_ for _ in ()).throw(erro))
+        self.assertIsNone(ns["comentario_com_id"](987654, "SENTINEL_QUERY", "owner-ficticio"))
+        self.assertIs(ns["editar_comentario"](987654, "texto fictício", "owner-ficticio"), False)
+        self.assertEqual(len(logs), 2)
+        for linha in logs:
+            self.assertIn("RuntimeError (HTTP 502)", linha)
+            for sentinela in ("SENTINEL", "987654", "REPO-FAKE", "/issues/"):
+                self.assertNotIn(sentinela, linha)
 
     def test_log_modo_pensar_nao_recebe_a_pergunta_e_o_fluxo_o_chama(self):
         logs = []
