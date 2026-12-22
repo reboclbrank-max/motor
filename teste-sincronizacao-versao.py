@@ -403,5 +403,35 @@ class Sincronizacao(unittest.TestCase):
             S._ler_local('MEMORIA/novo.txt')
         self.assertEqual(Path('fora.txt').read_bytes(), b'privado, nunca enviar')
 
+    def test_walk_error_before_scan_fails_without_saving_manifest(self):
+        self.baixar()
+        saved = []
+        def failed_walk(path, followlinks=False, onerror=None):
+            if onerror is not None:
+                onerror(PermissionError('fixture denied before traversal'))
+            yield path, [], []
+        with patch.object(S.os, 'walk', side_effect=failed_walk), patch.object(S, '_salvar_base', side_effect=lambda base: saved.append(dict(base))):
+            self.assertEqual(S.subir(), 1)
+        self.assertEqual(saved, [])
+        self.assertEqual(self.store[self.arq], b'original')
+        self.assertEqual(self.puts, [])
+
+    def test_walk_error_after_first_upload_fails_without_rollback_claim(self):
+        self.baixar()
+        Path(self.arq).write_bytes(b'fixture partial upload')
+        saved = []
+        def failing_after_first_yield(path, followlinks=False, onerror=None):
+            # The first yielded file is fully processed (including its PUT) before
+            # os.walk resumes and reports the later directory error.
+            yield path, [], ['estado.json']
+            if onerror is not None:
+                onerror(PermissionError('fixture denied after partial traversal'))
+            yield path, [], ['other.json']
+        with patch.object(S.os, 'walk', side_effect=failing_after_first_yield), patch.object(S, '_salvar_base', side_effect=lambda base: saved.append(dict(base))):
+            self.assertEqual(S.subir(), 1)
+        self.assertEqual(len(self.puts), 1)
+        self.assertEqual(self.store[self.arq], b'fixture partial upload')
+        self.assertEqual(saved, [])  # no completion manifest; prior remote PUT is not rolled back
+
 if __name__=='__main__':unittest.main()
 

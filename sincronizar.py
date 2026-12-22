@@ -326,7 +326,12 @@ def _subir_sem_trava():
     if remoto is None:
         return 1
     enviados, iguais, erros = 0, 0, 0
-    for raiz, pastas, arquivos in os.walk(PASTA, followlinks=False):
+    # A walk error may arrive after an earlier remote PUT; there is no rollback
+    # for those sends. Abort before saving a completion manifest for partial scan.
+    def falhou(erro):
+        # Não confirme manifesto de base após uma varredura parcial/silenciosa.
+        raise erro
+    for raiz, pastas, arquivos in os.walk(PASTA, followlinks=False, onerror=falhou):
         pastas[:] = [d for d in pastas if not os.path.islink(os.path.join(raiz, d))]
         for nome in sorted(arquivos):
             caminho = os.path.join(raiz, nome).replace(os.sep, "/")
