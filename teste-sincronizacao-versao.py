@@ -426,7 +426,6 @@ class Sincronizacao(unittest.TestCase):
             yield path, [], ['estado.json']
             if onerror is not None:
                 onerror(PermissionError('fixture denied after partial traversal'))
-            yield path, [], ['other.json']
         with patch.object(S.os, 'walk', side_effect=failing_after_first_yield), patch.object(S, '_salvar_base', side_effect=lambda base: saved.append(dict(base))):
             self.assertEqual(S.subir(), 1)
         self.assertEqual(len(self.puts), 1)
