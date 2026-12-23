@@ -135,10 +135,10 @@ class RetomadaOrigem(unittest.TestCase):
             self.assertEqual(T._ORIGEM.get()['conversa'],9)
             self.criar()
             return 'terminei','M',[],None
-        with T.contexto_mensagem(42,'a42'),patch.object(C,'fila_respostas_carregar',return_value=[item]),patch.object(C,'fila_respostas_salvar') as salvar,patch.object(C,'responder_com_ferramentas',side_effect=modelo),patch.object(R,'responder') as publicar:
+        with T.contexto_mensagem(42,'a42'),patch.object(C,'fila_respostas_carregar',return_value=[item]),patch.object(C,'fila_respostas_remover') as remover,patch.object(C,'responder_com_ferramentas',side_effect=modelo),patch.object(R,'responder') as publicar:
             R.drenar_fila_respostas()
             self.assertEqual(T._ORIGEM.get()['conversa'],42)
-            salvar.assert_not_called();publicar.assert_not_called()
+            remover.assert_not_called();publicar.assert_not_called()
 
 
     def test_dois_processos_retomam_checkpoint_apos_saida_abrupta(self):
