@@ -348,11 +348,27 @@ def sha_arquivo(caminho):
 def acrescentar_memoria(caminho, linha, titulo=None):
     """Acrescenta uma linha a um arquivo de memória no repositório (com retry em conflito)."""
     for tentativa in range(3):
-        atual = ler(caminho, (titulo + "\n") if titulo else "")
+        # Conteúdo e SHA têm de vir do MESMO GET. O disco pode estar atrás do remoto;
+        # combinar `ler(local)` com SHA atual permitia sobrescrever silenciosamente memória
+        # escrita por outro worker.
+        try:
+            info = gh("GET", f"/repos/{REPO}/contents/{caminho}")
+        except RuntimeError as e:
+            if "→ HTTP 404" in str(e):
+                atual, sha = ((titulo + "\n") if titulo else ""), None
+            else:
+                raise
+        else:
+            if not isinstance(info, dict) or not isinstance(info.get("content"), str) or not info.get("sha"):
+                raise RuntimeError("memoria_nao_observavel")
+            try:
+                atual = base64.b64decode(info["content"], validate=True).decode("utf-8").strip()
+            except Exception:
+                raise RuntimeError("memoria_invalida") from None
+            sha = info["sha"]
         novo = (atual.rstrip() + "\n\n" + linha).strip() + "\n"
         dados = {"message": f"memoria: {linha[:40]}",
                  "content": base64.b64encode(novo.encode("utf-8")).decode("ascii")}
-        sha = sha_arquivo(caminho)
         if sha:
             dados["sha"] = sha
         try:

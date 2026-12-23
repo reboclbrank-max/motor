@@ -16,13 +16,19 @@ class MemoriaPersistente(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory();self.cwd=os.getcwd();os.chdir(self.tmp.name)
         self.path='MEMORIA/memoria-longa.md';Path('MEMORIA').mkdir()
         self.antigo='# Fatos\n\n- fato anterior\n';Path(self.path).write_text(self.antigo)
-        self.remoto=self.antigo;self.publicacoes=0
+        self.remoto=self.antigo;self.remote_sha=1;self.publicacoes=0
     def tearDown(self):
         os.chdir(self.cwd);self.tmp.cleanup()
     def api(self,metodo,caminho,corpo=None):
         if metodo=='PUT':
-            self.remoto=base64.b64decode(corpo['content']).decode();self.publicacoes+=1;return {}
-        if metodo=='GET':return {'sha':'sha-teste'}
+            if self.remoto is None:
+                if corpo.get('sha') is not None:raise RuntimeError('GitHub API PUT → HTTP 409')
+            elif corpo.get('sha')!=str(self.remote_sha):
+                raise RuntimeError('GitHub API PUT → HTTP 409')
+            self.remoto=base64.b64decode(corpo['content']).decode();self.remote_sha+=1;self.publicacoes+=1;return {}
+        if metodo=='GET':
+            if self.remoto is None:raise RuntimeError('GitHub API GET → HTTP 404')
+            return {'sha':str(self.remote_sha),'content':base64.b64encode(self.remoto.encode()).decode()}
         raise AssertionError(metodo)
     def sincronizar(self):
         # Usa subir() real e hashes reais dos bytes; a escrita direta já foi persistida.
@@ -53,10 +59,16 @@ class MemoriaPersistente(unittest.TestCase):
         with patch.object(C,'gh',side_effect=self.api),patch.object(C,'_gravar_local_memoria',side_effect=OSError('disco')):
             with self.assertRaises(OSError):C.acrescentar_memoria(self.path,'- DADO')
     def test_cria_pasta_primeira_gravacao(self):
-        Path(self.path).unlink();Path('MEMORIA').rmdir()
+        Path(self.path).unlink();Path('MEMORIA').rmdir();self.remoto=None;self.remote_sha=0
         with patch.object(C,'gh',side_effect=self.api):
             C.acrescentar_memoria(self.path,'- PRIMEIRO',titulo='# Fatos')
         self.assertIn('PRIMEIRO',Path(self.path).read_text())
+    def test_stale_local_copy_cannot_overwrite_remote_memory(self):
+        self.remoto=self.antigo.rstrip()+'\\n\\n- alteração remota concorrente\\n'
+        with patch.object(C,'gh',side_effect=self.api):
+            self.assertTrue(C.acrescentar_memoria(self.path,'- NOVA LINHA'))
+        self.assertIn('alteração remota concorrente',self.remoto)
+        self.assertIn('NOVA LINHA',self.remoto)
     def test_put_accepted_response_lost_is_verified_not_reported_failed(self):
         calls={'put':0}
         def api_incerta(metodo,caminho,corpo=None):
