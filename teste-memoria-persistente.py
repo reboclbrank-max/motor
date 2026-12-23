@@ -4,8 +4,10 @@ import importlib.util
 import os
 from pathlib import Path
 import tempfile
+import sys
 import unittest
 from unittest.mock import patch
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import comum as C
 import sincronizar as S
 
@@ -55,5 +57,19 @@ class MemoriaPersistente(unittest.TestCase):
         with patch.object(C,'gh',side_effect=self.api):
             C.acrescentar_memoria(self.path,'- PRIMEIRO',titulo='# Fatos')
         self.assertIn('PRIMEIRO',Path(self.path).read_text())
+    def test_put_accepted_response_lost_is_verified_not_reported_failed(self):
+        calls={'put':0}
+        def api_incerta(metodo,caminho,corpo=None):
+            if metodo=='GET':
+                return {'sha':'sha-teste','content':base64.b64encode(self.remoto.encode()).decode()}
+            if metodo=='PUT':
+                self.remoto=base64.b64decode(corpo['content']).decode();calls['put']+=1
+                raise RuntimeError('GitHub API PUT: transporte indisponível')
+            raise AssertionError(metodo)
+        with patch.object(C,'gh',side_effect=api_incerta):
+            self.assertTrue(C.acrescentar_memoria(self.path,'- INCERTO-CONFIRMADO'))
+        self.assertEqual(calls['put'],1, 'não repete uma gravação de resultado incerto')
+        self.assertEqual(self.remoto.count('INCERTO-CONFIRMADO'),1)
+        self.assertEqual(Path(self.path).read_text().strip(),self.remoto.strip())
 
 if __name__=='__main__':unittest.main()

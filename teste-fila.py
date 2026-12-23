@@ -4,24 +4,60 @@
 import json
 import base64
 import sys
+import threading
+import types
+import contextlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import comum as C
 import responder as R
 
+# Dependência externa ao escopo desta fixture: a fila aqui usa apenas caminhos de resposta.
+operacao_leitura = types.ModuleType("operacao_leitura")
+operacao_leitura.eh_operacional = lambda texto: False
+sys.modules["operacao_leitura"] = operacao_leitura
+trabalhos = types.ModuleType("trabalhos")
+trabalhos.contexto_mensagem = lambda *a, **k: contextlib.nullcontext()
+trabalhos.recuperar_da_origem = lambda: None
+sys.modules["trabalhos"] = trabalhos
+
 store = {}
+version = 0
+lock = threading.Lock()
+read_barrier = None
+barrier_reads_left = 0
 def fake_gh(metodo, caminho, corpo=None):
+    global version, barrier_reads_left
     if not caminho.endswith(C.ARQ_FILA_RESPOSTAS):
         raise RuntimeError("HTTP 404")
-    if C.ARQ_FILA_RESPOSTAS not in store:
-        raise RuntimeError("GitHub API → HTTP 404: ausente")
-    return {"content": base64.b64encode(store[C.ARQ_FILA_RESPOSTAS].encode()).decode()}
+    if metodo == "GET":
+        with lock:
+            if C.ARQ_FILA_RESPOSTAS not in store:
+                raise RuntimeError("GitHub API → HTTP 404: ausente")
+            result = {"sha": str(version), "content": base64.b64encode(store[C.ARQ_FILA_RESPOSTAS].encode()).decode()}
+            wait = read_barrier is not None and barrier_reads_left > 0
+            if wait:
+                barrier_reads_left -= 1
+        if wait:
+            read_barrier.wait(timeout=3)
+        return result
+    if metodo == "PUT":
+        with lock:
+            existe = C.ARQ_FILA_RESPOSTAS in store
+            if (existe and corpo.get("sha") != str(version)) or (not existe and corpo.get("sha") is not None):
+                raise RuntimeError("GitHub API PUT → HTTP 409")
+            store[C.ARQ_FILA_RESPOSTAS] = base64.b64decode(corpo["content"]).decode()
+            version += 1
+            return {"content": {"sha": str(version)}}
+    raise AssertionError(metodo)
 C.gh = fake_gh
 
 
 def fake_escrever(caminho, conteudo, mensagem=""):
+    global version
     store[caminho] = conteudo
+    version += 1
     return True
 
 
@@ -93,6 +129,23 @@ check("preserva a primeira pendência do lote de 40", C.fila_respostas_carregar(
 texto_longo = "X" * 12000
 C.fila_respostas_adicionar(999, texto_longo, "longo999")
 check("texto longo não é cortado ao enfileirar", C.fila_respostas_carregar()[-1]["texto"] == texto_longo)
+
+# ---- regressão CAS: dois trabalhadores adicionam em paralelo ----
+C.fila_respostas_salvar([])
+read_barrier = threading.Barrier(2)
+barrier_reads_left = 2
+errors = []
+def worker(numero):
+    try:
+        C.fila_respostas_adicionar(numero, "pergunta sintética", f"race-{numero}")
+    except Exception as e:
+        errors.append(type(e).__name__)
+threads = [threading.Thread(target=worker, args=(n,)) for n in (501, 502)]
+for t in threads: t.start()
+for t in threads: t.join(timeout=5)
+read_barrier = None
+check("dois workers concorrentes terminam sem erro", not errors and all(not t.is_alive() for t in threads))
+check("CAS preserva as duas inclusões concorrentes", {i["numero"] for i in C.fila_respostas_carregar()} == {501, 502})
 
 print("\nTESTE FILA DE RESPOSTAS:", "TUDO OK ✓" if ok else "FALHOU ✗")
 sys.exit(0 if ok else 1)

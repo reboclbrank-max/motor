@@ -365,7 +365,24 @@ def acrescentar_memoria(caminho, linha, titulo=None):
                 pass
             return True
         except RuntimeError as e:
-            if "409" not in str(e) or tentativa == 2:
+            # PUT pode ter sido aceito e a resposta perdida. Confirme por leitura antes de
+            # repetir ou declarar falha; se escritores paralelos acrescentaram depois, o
+            # resultado esperado pode ser um prefixo completo do conteúdo mais novo.
+            try:
+                verificado = gh("GET", f"/repos/{REPO}/contents/{caminho}")
+                persistido = base64.b64decode(verificado["content"]).decode("utf-8").strip()
+            except Exception:
+                persistido = None
+            if persistido is not None and novo.strip() in persistido:
+                _gravar_local_memoria(caminho, persistido, estrito=True)
+                try:
+                    esquecer_fontes_de_decisao()
+                except Exception:
+                    pass
+                return True
+            conflito = "409" in str(e) or "422" in str(e)
+            incerto = "transporte indisponível" in str(e)
+            if tentativa == 2 or not (conflito or incerto):
                 raise
             time.sleep(2)
     return False
@@ -6265,19 +6282,83 @@ def fila_respostas_carregar():
     return itens
 
 
+def _fila_respostas_leitura_com_sha():
+    """Lê fila e SHA do mesmo snapshot para escrita condicional."""
+    try:
+        info = gh("GET", f"/repos/{REPO}/contents/{ARQ_FILA_RESPOSTAS}")
+    except RuntimeError as e:
+        if "→ HTTP 404" in str(e):
+            return [], None
+        raise
+    if not isinstance(info, dict) or not isinstance(info.get("content"), str) or not info.get("sha"):
+        raise RuntimeError("fila_nao_observavel")
+    try:
+        itens = json.loads(base64.b64decode(info["content"], validate=True).decode("utf-8"))
+    except Exception:
+        raise RuntimeError("fila_invalida") from None
+    if not isinstance(itens, list) or any(not isinstance(i, dict) for i in itens):
+        raise RuntimeError("fila_invalida")
+    return itens, info["sha"]
+
+
+def fila_respostas_mutar(mutacao):
+    """Reaplica mutação idempotente sobre snapshot atual, protegida pelo SHA do Contents API.
+
+    Em conflito ou resultado de PUT incerto, relê e verifica/reaplica a mutação. Nunca
+    repete o mesmo snapshot com um SHA recém-lido: isso era a origem do lost update.
+    """
+    for tentativa in range(3):
+        atuais, sha = _fila_respostas_leitura_com_sha()
+        desejados = mutacao(list(atuais))
+        if desejados == atuais:
+            return False
+        payload = {
+            "message": "fila de respostas pendentes",
+            "content": base64.b64encode(json.dumps(desejados, ensure_ascii=False, indent=1).encode("utf-8")).decode("ascii"),
+        }
+        if sha is not None:
+            payload["sha"] = sha
+        try:
+            gh("PUT", f"/repos/{REPO}/contents/{ARQ_FILA_RESPOSTAS}", payload)
+            return True
+        except Exception as erro:
+            # O PUT pode ter sido aceito antes da queda. Nunca alegar sucesso sem reler.
+            atuais_apos, _sha_apos = _fila_respostas_leitura_com_sha()
+            if atuais_apos == desejados:
+                return True
+            # Reaplicar apenas se houve conflito conhecido ou resposta de transporte incerta;
+            # como a mutação é por identidade, repeti-la não duplica a operação.
+            if tentativa == 2:
+                raise RuntimeError("fila_gravacao_nao_confirmada") from None
+            if isinstance(erro, RuntimeError) and not any(c in str(erro) for c in ("409", "422")):
+                # Erro definitivo (por exemplo 401/403) não vira loop de escrita.
+                if "transporte indisponível" not in str(erro):
+                    raise
+    return False
+
+
 def fila_respostas_salvar(itens):
+    """Compatibilidade: substituição total não é merge concorrente; não use no dreno."""
     return escrever_remoto(ARQ_FILA_RESPOSTAS,
                            json.dumps(itens, ensure_ascii=False, indent=1),
                            "fila de respostas pendentes")
 
 
 def fila_respostas_adicionar(numero, texto, marca):
-    itens = fila_respostas_carregar()
-    if any(i.get("marca") == marca and i.get("numero") == numero for i in itens):
-        return False
-    itens.append({"numero": numero, "texto": (texto or ""), "marca": marca,
-                  "em": agora().isoformat(timespec="seconds")})
-    return fila_respostas_salvar(itens)
+    item = {"numero": numero, "texto": (texto or ""), "marca": marca,
+            "em": agora().isoformat(timespec="seconds")}
+    def adicionar(itens):
+        if any(i.get("marca") == marca and i.get("numero") == numero for i in itens):
+            return itens
+        return itens + [item]
+    return fila_respostas_mutar(adicionar)
+
+
+def fila_respostas_remover(numero, marca):
+    """Remove a origem por identidade no snapshot mais recente; preserva inclusões paralelas."""
+    return fila_respostas_mutar(lambda itens: [
+        i for i in itens if not (i.get("numero") == numero and i.get("marca") == marca)
+    ])
 
 
 def registrar_resposta_cache(pergunta, resposta, conversa=None):

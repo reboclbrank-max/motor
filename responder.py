@@ -799,11 +799,12 @@ def drenar_fila_respostas(orcamento_s=180):
     revisao = varrer.revisao_historica()
 
     def retirar(item):
-        novo = list(restantes)
-        novo.remove(item)
-        if not C.fila_respostas_salvar(novo):
-            raise RuntimeError("fila: checkpoint nao confirmado")
-        restantes[:] = novo
+        if not C.fila_respostas_remover(item.get("numero"), item.get("marca")):
+            # Item já removido por outro trabalhador também é checkpoint confirmado.
+            atuais = C.fila_respostas_carregar()
+            if any(i.get("numero") == item.get("numero") and i.get("marca") == item.get("marca") for i in atuais):
+                raise RuntimeError("fila: checkpoint nao confirmado")
+        restantes[:] = [i for i in restantes if not (i.get("numero") == item.get("numero") and i.get("marca") == item.get("marca"))]
 
     for item in itens:
         if time.monotonic() - inicio >= orcamento_s:
@@ -909,8 +910,7 @@ def responder_operacao_leitura(numero,texto,marca):
         resposta="Conferência operacional concluída com fontes reais. Uma resposta anterior sem este recibo não comprovava a entrega.\n\n"+recibo+"\n\n"+O.marcador(marca)
         if not ja_respondida(numero,marca):responder(numero,resposta,marca)
         if not ja_respondida(numero,marca):raise RuntimeError('entrega nao confirmada')
-        fila=C.fila_respostas_carregar();nova=[i for i in fila if not(i.get('numero')==numero and i.get('marca')==marca)]
-        if len(nova)!=len(fila) and not C.fila_respostas_salvar(nova):raise RuntimeError('checkpoint de fila nao confirmado')
+        C.fila_respostas_remover(numero, marca)
         return 0
     except Exception as e:
         C.log('leitura operacional: bloqueio verificavel ('+type(e).__name__+')')
@@ -931,8 +931,7 @@ def responder_autonomia(numero,texto,marca):
         resposta="Execução interna concluída no escopo autorizado; resultado conferido tecnicamente e disponível para revisão.\n\n"+recibo+"\n\n<!--entrega-autonomia-verificada:"+marca+"-->"
         if not ja_respondida(numero,marca):responder(numero,resposta,marca)
         if not ja_respondida(numero,marca):raise RuntimeError('entrega não confirmada')
-        fila=C.fila_respostas_carregar();nova=[i for i in fila if not(i.get('numero')==numero and i.get('marca')==marca)]
-        if len(nova)!=len(fila) and not C.fila_respostas_salvar(nova):raise RuntimeError('fila não confirmada')
+        C.fila_respostas_remover(numero, marca)
         return 0
     except A.Aguardar as e:
         garantir_pendencia(numero,texto,marca)
@@ -941,8 +940,7 @@ def responder_autonomia(numero,texto,marca):
     except A.Revisao as e:
         # Bloqueio é explícito, não é recibo de sucesso. Não repetir efeitos incertos.
         responder(numero,"**Não executei integralmente este objetivo. Revisão necessária:** "+str(e).replace('<!--','&lt;!--'),marca)
-        fila=C.fila_respostas_carregar();nova=[i for i in fila if not(i.get('numero')==numero and i.get('marca')==marca)]
-        if len(nova)!=len(fila):C.fila_respostas_salvar(nova)
+        C.fila_respostas_remover(numero, marca)
         return 0
 
 def principal():
