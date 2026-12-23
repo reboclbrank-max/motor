@@ -56,16 +56,19 @@ class Retomada(unittest.TestCase):
         self.entregues = set()
         self.publicacoes = []
         self.checkpoints = []
-        def salvar(itens):
-            self.fila = copy.deepcopy(itens)
-            self.checkpoints.append(copy.deepcopy(itens))
+        def remover(numero, marca):
+            nova = [i for i in self.fila if not (i.get('numero') == numero and i.get('marca') == marca)]
+            if len(nova) == len(self.fila):
+                return False
+            self.fila = copy.deepcopy(nova)
+            self.checkpoints.append(copy.deepcopy(nova))
             return True
         def publicar(n, t, m, **kw):
             self.publicacoes.append(m)
             self.entregues.add(m)
         funcs = [patch.object(C, 'gh', side_effect=RuntimeError('HTTP 404')),
                  patch.object(C, 'fila_respostas_carregar', lambda: copy.deepcopy(self.fila)),
-                 patch.object(C, 'fila_respostas_salvar', salvar),
+                 patch.object(C, 'fila_respostas_remover', remover),
                  patch.object(R, 'ja_respondida', lambda n, m: m in self.entregues),
                  patch.object(R, 'responder', publicar),
                  patch.object(C, 'historico_da_conversa', lambda n: []),
@@ -101,7 +104,7 @@ class Retomada(unittest.TestCase):
         self.assertEqual(len(self.fila), 5)
 
     def test_checkpoint_falhou_reentrada_confere_marca(self):
-        with patch.object(C, 'fila_respostas_salvar', return_value=False):
+        with patch.object(C, 'fila_respostas_remover', return_value=False):
             with self.assertRaisesRegex(RuntimeError, 'checkpoint nao confirmado'):
                 R.drenar_fila_respostas()
         self.assertEqual(len(self.fila), 5)
