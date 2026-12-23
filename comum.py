@@ -6346,10 +6346,16 @@ def fila_respostas_mutar(mutacao):
             # como a mutação é por identidade, repeti-la não duplica a operação.
             if tentativa == 2:
                 raise RuntimeError("fila_gravacao_nao_confirmada") from None
-            if isinstance(erro, RuntimeError) and not any(c in str(erro) for c in ("409", "422")):
-                # Erro definitivo (por exemplo 401/403) não vira loop de escrita.
-                if "transporte indisponível" not in str(erro):
-                    raise
+            conflito = isinstance(erro, RuntimeError) and any(c in str(erro) for c in ("409", "422"))
+            transporte_incerto = (
+                isinstance(erro, (TimeoutError, ConnectionError, OSError,
+                                  urllib.error.URLError, http.client.HTTPException))
+                or (isinstance(erro, RuntimeError) and "transporte indisponível" in str(erro))
+            )
+            # Só rebaseia em conflito concorrente ou transporte incerto; falha de código,
+            # validação ou permissão não é um motivo para repetir PUT.
+            if not (conflito or transporte_incerto):
+                raise
     return False
 
 
