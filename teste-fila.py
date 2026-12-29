@@ -27,15 +27,22 @@ version = 0
 lock = threading.Lock()
 read_barrier = None
 barrier_reads_left = 0
+content_mode = "normal"
+put_count = 0
 def fake_gh(metodo, caminho, corpo=None):
-    global version, barrier_reads_left
+    global version, barrier_reads_left, put_count
     if not caminho.endswith(C.ARQ_FILA_RESPOSTAS):
         raise RuntimeError("HTTP 404")
     if metodo == "GET":
         with lock:
             if C.ARQ_FILA_RESPOSTAS not in store:
                 raise RuntimeError("GitHub API → HTTP 404: ausente")
-            result = {"sha": str(version), "content": base64.b64encode(store[C.ARQ_FILA_RESPOSTAS].encode()).decode()}
+            content = base64.b64encode(store[C.ARQ_FILA_RESPOSTAS].encode()).decode()
+            if content_mode == "wrapped":
+                content = content[:8] + "\n" + content[8:]
+            elif content_mode == "invalid":
+                content = content + "!!!"
+            result = {"sha": str(version), "content": content}
             wait = read_barrier is not None and barrier_reads_left > 0
             if wait:
                 barrier_reads_left -= 1
@@ -44,6 +51,7 @@ def fake_gh(metodo, caminho, corpo=None):
         return result
     if metodo == "PUT":
         with lock:
+            put_count += 1
             existe = C.ARQ_FILA_RESPOSTAS in store
             if (existe and corpo.get("sha") != str(version)) or (not existe and corpo.get("sha") is not None):
                 raise RuntimeError("GitHub API PUT → HTTP 409")
@@ -146,6 +154,25 @@ for t in threads: t.join(timeout=5)
 read_barrier = None
 check("dois workers concorrentes terminam sem erro", not errors and all(not t.is_alive() for t in threads))
 check("CAS preserva as duas inclusões concorrentes", {i["numero"] for i in C.fila_respostas_carregar()} == {501, 502})
+
+# ---- Contents API: whitespace base64 válido e lixo realmente inválido ----
+content_mode = "wrapped"
+check("base64 Content com quebra de linha é aceito", C.fila_respostas_adicionar(503, "wrap", "wrap-503") is True)
+content_mode = "invalid"
+puts_before = put_count
+try:
+    C.fila_respostas_adicionar(504, "bad", "bad-504")
+    invalid_rejected = False
+except RuntimeError as e:
+    invalid_rejected = "fila_invalida" in str(e)
+check("base64 corrompido é rejeitado sem PUT", invalid_rejected and put_count == puts_before)
+try:
+    C.fila_respostas_carregar()
+    load_invalid_rejected = False
+except RuntimeError as e:
+    load_invalid_rejected = "fila_invalida" in str(e)
+check("leitura da fila também rejeita base64 corrompido", load_invalid_rejected)
+content_mode = "normal"
 
 print("\nTESTE FILA DE RESPOSTAS:", "TUDO OK ✓" if ok else "FALHOU ✗")
 sys.exit(0 if ok else 1)
