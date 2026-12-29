@@ -78,12 +78,21 @@ class DecisaoMudouForaDaConversa(Base):
         self.assertEqual(self.cache([e]), RESP_17)          # antes do comando: serve
 
         # comando direto de verdade: escreve na memória pela função que o chat usa
-        C.sha_arquivo = lambda caminho: None
-        C.gh = lambda metodo, caminho, corpo=None: {}
+        def fake_gh(metodo, caminho, corpo=None):
+            alvo = "MEMORIA/anotacoes.md"
+            if metodo == "GET":
+                bruto = self.memoria[alvo].encode()
+                import base64
+                return {"sha": "sha-cache-falso", "content": base64.b64encode(bruto).decode()}
+            if metodo == "PUT":
+                import base64
+                self.memoria[alvo] = base64.b64decode(corpo["content"]).decode()
+                return {"content": {"sha": "sha-cache-falso-novo"}}
+            raise AssertionError(metodo)
+        C.gh = fake_gh
         C._gravar_local_memoria = lambda caminho, texto, estrito=False: self.memoria.__setitem__(
             str(caminho), texto)
-        with patch.object(C, "escrever_remoto", return_value=True):
-            R.executar_comandos_soltos("anotar: o prazo do devlog agora é 7 dias")
+        R.executar_comandos_soltos("anotar: o prazo do devlog agora é 7 dias")
 
         self.assertIn("7 dias", self.memoria["MEMORIA/anotacoes.md"])
         self.assertIsNone(self.cache([e]))

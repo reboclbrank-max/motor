@@ -60,7 +60,7 @@ class ContextoPedido(unittest.TestCase):
         item={'numero':42,'marca':'a42','texto':'analise o relatório'}
         def modelo(*args,**kwargs):
             self.assertFalse(casa.pedido_explicito());return 'resultado','fake',[],None
-        with patch.object(C,'fila_respostas_carregar',return_value=[item]),patch.object(R,'ja_respondida',side_effect=[False,True]),patch.object(C,'historico_da_conversa',return_value=[]),patch.object(C,'responder_com_ferramentas',side_effect=modelo),patch.object(T,'recuperar_da_origem',return_value=None),patch.object(R,'responder'),patch.object(C,'fila_respostas_salvar',return_value=True),patch.object(C,'registrar_conversa'),patch.object(C,'registrar_resposta_cache'):
+        with patch.object(C,'fila_respostas_carregar',return_value=[item]),patch.object(R,'ja_respondida',side_effect=[False,True]),patch.object(C,'historico_da_conversa',return_value=[]),patch.object(C,'responder_com_ferramentas',side_effect=modelo),patch.object(T,'recuperar_da_origem',return_value=None),patch.object(R,'responder'),patch.object(C,'fila_respostas_remover',return_value=True),patch.object(C,'registrar_conversa'),patch.object(C,'registrar_resposta_cache'):
             R.drenar_fila_respostas()
         self.assertTrue(casa.pedido_explicito())
 

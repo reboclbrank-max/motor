@@ -14,8 +14,8 @@ class Fila(unittest.TestCase):
   def gh(m,p,*a):return [c] if '/comments?' in p else [i]
   with patch.object(V.C,'gh',side_effect=gh):self.assertEqual(S.perguntas_sem_resposta({}),[])
  def test_fila_historica_preservada_sem_modelo_ou_envio(self):
-  with patch.object(R.C,'fila_respostas_carregar',return_value=[{'numero':85,'texto':'pedido antigo','marca':'c123'}]),patch.object(V,'revisao_historica',return_value={(85,'c123')}),patch.object(R.C,'responder_com_ferramentas') as m,patch.object(R.C,'fila_respostas_salvar') as salvar:
-   R.drenar_fila_respostas();m.assert_not_called();salvar.assert_not_called()
+  with patch.object(R.C,'fila_respostas_carregar',return_value=[{'numero':85,'texto':'pedido antigo','marca':'c123'}]),patch.object(V,'revisao_historica',return_value={(85,'c123')}),patch.object(R.C,'responder_com_ferramentas') as m,patch.object(R.C,'fila_respostas_remover') as remover:
+   R.drenar_fila_respostas();m.assert_not_called();remover.assert_not_called()
  def test_evento_historico_ignorado_antes_de_ler_mensagem(self):
   with patch.dict(os.environ,{'REPROCESSAR_ISSUE':'85','REPROCESSAR_COMMENT':'123'}),patch.object(V,'revisao_historica',return_value={(85,'c123')}),patch.object(R.C,'gh') as gh:
    self.assertIsNone(R.do_evento());gh.assert_not_called()

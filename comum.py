@@ -345,29 +345,89 @@ def sha_arquivo(caminho):
         return None
 
 
+def _decodificar_contents_base64(conteudo):
+    """Decodifica `content` da Contents API: ignora whitespace ASCII, rejeita lixo."""
+    if not isinstance(conteudo, str):
+        raise ValueError("conteudo base64 invalido")
+    try:
+        bruto = conteudo.encode("ascii")
+    except UnicodeEncodeError:
+        raise ValueError("conteudo base64 invalido") from None
+    compacto = bruto.translate(None, b" \t\r\n\v\f")
+    return base64.b64decode(compacto, validate=True)
+
+
 def acrescentar_memoria(caminho, linha, titulo=None):
     """Acrescenta uma linha a um arquivo de memória no repositório (com retry em conflito)."""
     for tentativa in range(3):
-        atual = ler(caminho, (titulo + "\n") if titulo else "")
+        # Conteúdo e SHA têm de vir do MESMO GET. O disco pode estar atrás do remoto;
+        # combinar `ler(local)` com SHA atual permitia sobrescrever silenciosamente memória
+        # escrita por outro worker.
+        try:
+            info = gh("GET", f"/repos/{REPO}/contents/{caminho}")
+        except RuntimeError as e:
+            if "→ HTTP 404" in str(e):
+                atual, sha = ((titulo + "\n") if titulo else ""), None
+            else:
+                raise
+        else:
+            if not isinstance(info, dict) or not isinstance(info.get("content"), str) or not info.get("sha"):
+                raise RuntimeError("memoria_nao_observavel")
+            try:
+                atual = _decodificar_contents_base64(info["content"]).decode("utf-8").strip()
+            except Exception:
+                raise RuntimeError("memoria_invalida") from None
+            sha = info["sha"]
         novo = (atual.rstrip() + "\n\n" + linha).strip() + "\n"
         dados = {"message": f"memoria: {linha[:40]}",
                  "content": base64.b64encode(novo.encode("utf-8")).decode("ascii")}
-        sha = sha_arquivo(caminho)
         if sha:
             dados["sha"] = sha
         try:
             gh("PUT", f"/repos/{REPO}/contents/{caminho}", dados)
-            _gravar_local_memoria(caminho, novo, estrito=True)
-            # a memória mudou: o carimbo das decisões não vale mais (ver FONTES_DE_DECISAO)
+        except (RuntimeError, TimeoutError, ConnectionError, OSError,
+                urllib.error.URLError, http.client.HTTPException) as e:
+            # A camada gh() normalmente encapsula queda de transporte como RuntimeError,
+            # mas um opener/adapter pode levantar TimeoutError/URLError diretamente.
+            # Em qualquer resposta incerta, releia antes de afirmar falha ou tentar de novo.
             try:
-                esquecer_fontes_de_decisao()
+                verificado = gh("GET", f"/repos/{REPO}/contents/{caminho}")
+                persistido = _decodificar_contents_base64(verificado["content"]).decode("utf-8").strip()
             except Exception:
-                pass
-            return True
-        except RuntimeError as e:
-            if "409" not in str(e) or tentativa == 2:
+                persistido = None
+            if persistido is not None and persistido.startswith(novo.strip()):
+                _gravar_local_memoria(caminho, persistido, estrito=True)
+                try:
+                    esquecer_fontes_de_decisao()
+                except Exception:
+                    pass
+                return True
+            conflito = isinstance(e, RuntimeError) and "409" in str(e)
+            url_transport = isinstance(e, urllib.error.URLError) and not isinstance(e, urllib.error.HTTPError)
+            transporte_incerto = (
+                (not isinstance(e, urllib.error.HTTPError)
+                 and isinstance(e, (TimeoutError, ConnectionError, OSError, http.client.HTTPException)))
+                or url_transport
+                or (isinstance(e, RuntimeError) and "transporte indisponível" in str(e))
+            )
+            if transporte_incerto:
+                # Uma releitura que não mostra o estado esperado não prova que o PUT não
+                # foi aplicado: outro worker pode tê-lo substituído. Nunca repetir às cegas.
+                raise RuntimeError("memoria_resultado_ambiguo") from e
+            if persistido is None:
+                raise RuntimeError("memoria_resultado_ambiguo") from e
+            if not conflito or tentativa == 2:
                 raise
             time.sleep(2)
+            continue
+        # I/O local fica fora do try de transporte: falha do espelho não deve repetir PUT.
+        _gravar_local_memoria(caminho, novo, estrito=True)
+        # a memória mudou: o carimbo das decisões não vale mais (ver FONTES_DE_DECISAO)
+        try:
+            esquecer_fontes_de_decisao()
+        except Exception:
+            pass
+        return True
     return False
 
 
@@ -6258,26 +6318,99 @@ def fila_respostas_carregar():
         raise
     if not isinstance(info, dict) or not isinstance(info.get("content"), str):
         raise RuntimeError("fila_nao_observavel")
-    bruto = base64.b64decode(info["content"]).decode("utf-8")
-    itens = json.loads(bruto)
+    try:
+        bruto = _decodificar_contents_base64(info["content"]).decode("utf-8")
+        itens = json.loads(bruto)
+    except Exception:
+        raise RuntimeError("fila_invalida") from None
     if not isinstance(itens, list) or any(not isinstance(i, dict) for i in itens):
         raise RuntimeError("fila_invalida")
     return itens
 
 
+def _fila_respostas_leitura_com_sha():
+    """Lê fila e SHA do mesmo snapshot para escrita condicional."""
+    try:
+        info = gh("GET", f"/repos/{REPO}/contents/{ARQ_FILA_RESPOSTAS}")
+    except RuntimeError as e:
+        if "→ HTTP 404" in str(e):
+            return [], None
+        raise
+    if not isinstance(info, dict) or not isinstance(info.get("content"), str) or not info.get("sha"):
+        raise RuntimeError("fila_nao_observavel")
+    try:
+        itens = json.loads(_decodificar_contents_base64(info["content"]).decode("utf-8"))
+    except Exception:
+        raise RuntimeError("fila_invalida") from None
+    if not isinstance(itens, list) or any(not isinstance(i, dict) for i in itens):
+        raise RuntimeError("fila_invalida")
+    return itens, info["sha"]
+
+
+def fila_respostas_mutar(mutacao):
+    """Reaplica mutação idempotente sobre snapshot atual, protegida pelo SHA do Contents API.
+
+    Em conflito ou resultado de PUT incerto, relê e verifica/reaplica a mutação. Nunca
+    repete o mesmo snapshot com um SHA recém-lido: isso era a origem do lost update.
+    """
+    for tentativa in range(3):
+        atuais, sha = _fila_respostas_leitura_com_sha()
+        desejados = mutacao(list(atuais))
+        if desejados == atuais:
+            return False
+        payload = {
+            "message": "fila de respostas pendentes",
+            "content": base64.b64encode(json.dumps(desejados, ensure_ascii=False, indent=1).encode("utf-8")).decode("ascii"),
+        }
+        if sha is not None:
+            payload["sha"] = sha
+        try:
+            gh("PUT", f"/repos/{REPO}/contents/{ARQ_FILA_RESPOSTAS}", payload)
+            return True
+        except Exception as erro:
+            # O PUT pode ter sido aceito antes da queda. Nunca alegar sucesso sem reler.
+            atuais_apos, _sha_apos = _fila_respostas_leitura_com_sha()
+            if atuais_apos == desejados:
+                return True
+            # Reaplicar apenas se houve conflito conhecido ou resposta de transporte incerta;
+            # como a mutação é por identidade, repeti-la não duplica a operação.
+            if tentativa == 2:
+                raise RuntimeError("fila_gravacao_nao_confirmada") from None
+            conflito = isinstance(erro, RuntimeError) and "409" in str(erro)
+            transporte_incerto = (
+                isinstance(erro, (TimeoutError, ConnectionError, OSError,
+                                  urllib.error.URLError, http.client.HTTPException))
+                or (isinstance(erro, RuntimeError) and "transporte indisponível" in str(erro))
+            )
+            # Só rebaseia em conflito concorrente ou transporte incerto; falha de código,
+            # validação ou permissão não é um motivo para repetir PUT.
+            if not (conflito or transporte_incerto):
+                raise
+    return False
+
+
 def fila_respostas_salvar(itens):
+    """Compatibilidade: substituição total não é merge concorrente; não use no dreno."""
     return escrever_remoto(ARQ_FILA_RESPOSTAS,
                            json.dumps(itens, ensure_ascii=False, indent=1),
                            "fila de respostas pendentes")
 
 
 def fila_respostas_adicionar(numero, texto, marca):
-    itens = fila_respostas_carregar()
-    if any(i.get("marca") == marca and i.get("numero") == numero for i in itens):
-        return False
-    itens.append({"numero": numero, "texto": (texto or ""), "marca": marca,
-                  "em": agora().isoformat(timespec="seconds")})
-    return fila_respostas_salvar(itens)
+    item = {"numero": numero, "texto": (texto or ""), "marca": marca,
+            "em": agora().isoformat(timespec="seconds")}
+    def adicionar(itens):
+        if any(i.get("marca") == marca and i.get("numero") == numero for i in itens):
+            return itens
+        return itens + [item]
+    return fila_respostas_mutar(adicionar)
+
+
+def fila_respostas_remover(numero, marca):
+    """Remove a origem por identidade no snapshot mais recente; preserva inclusões paralelas."""
+    return fila_respostas_mutar(lambda itens: [
+        i for i in itens if not (i.get("numero") == numero and i.get("marca") == marca)
+    ])
 
 
 def registrar_resposta_cache(pergunta, resposta, conversa=None):
