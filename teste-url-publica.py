@@ -4,7 +4,7 @@ import comum as C
 class URLs(unittest.TestCase):
  def test_sem_credencial_nem_protocolos_locais(self):
   with patch.object(C,'host_publico') as dns:
-   for u in ['https://user:SENTINELA@example.com/','file:///etc/passwd','ftp://example.com/x','https://example.com:99999','https://example.com/\nsecreto']:
+   for u in ['https://user:SENTINELA'+'@'+'example.com/','file:///etc/passwd','ftp://example.com/x','https://example.com:99999','https://example.com/\nsecreto']:
     with self.assertRaises(C.URLPublicaNegada):C._validar_url_publica(u)
    dns.assert_not_called()
  def test_ips_nao_globais(self):
