@@ -1,5 +1,5 @@
 import unittest,urllib.request
-from unittest.mock import patch,Mock
+from unittest.mock import patch,Mock,MagicMock
 import comum as C
 class URLs(unittest.TestCase):
  def test_sem_credencial_nem_protocolos_locais(self):
@@ -24,4 +24,16 @@ class URLs(unittest.TestCase):
  def test_abrir_nao_manda_redirect_bloqueado_ao_leitor(self):
   with patch.object(C,'host_publico',return_value=True),patch.object(C,'_buscar_bytes',side_effect=C.URLPublicaNegada('bloqueado')),patch.object(C,'_ler_via_jina') as leitor:
    self.assertIn('bloqueado',C.abrir_url('https://example.com')[1]);leitor.assert_not_called()
+ def test_feed_resolver_uses_public_redirect_handler(self):
+  req=urllib.request.Request('https://news.google.com/rss/articles/example')
+  resp=MagicMock();resp.geturl.return_value='https://publisher.example/article';resp.__enter__.return_value=resp
+  with patch.object(C,'_abrir_publico',return_value=resp) as opener:
+   self.assertEqual(C._resolver_link(req.full_url,timeout=7),'https://publisher.example/article')
+   opener.assert_called_once()
+   self.assertEqual(opener.call_args.args[0].full_url,req.full_url)
+   self.assertEqual(opener.call_args.kwargs.get('timeout'),7)
+ def test_feed_resolver_returns_none_when_redirect_validation_fails(self):
+  with patch.object(C,'_abrir_publico',side_effect=C.URLPublicaNegada('private redirect')) as opener:
+   self.assertIsNone(C._resolver_link('https://news.google.com/rss/x'))
+   opener.assert_called_once()
 if __name__=='__main__':unittest.main()
