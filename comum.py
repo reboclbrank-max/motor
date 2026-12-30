@@ -753,10 +753,11 @@ def abrir_url(url, limite_texto=6000):
 
 
 def _resolver_link(link, timeout=10):
+    """Resolve redirects from feeds using the same public-host checks as page reads."""
     try:
         req = urllib.request.Request(link)
         req.add_header("User-Agent", UA_NAVEGADOR)
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _abrir_publico(req, timeout=timeout) as r:
             return r.geturl()
     except Exception:
         return None
