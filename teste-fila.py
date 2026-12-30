@@ -7,6 +7,7 @@ import sys
 import threading
 import types
 import contextlib
+import urllib.error
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -173,6 +174,98 @@ except RuntimeError as e:
     load_invalid_rejected = "fila_invalida" in str(e)
 check("leitura da fila também rejeita base64 corrompido", load_invalid_rejected)
 content_mode = "normal"
+
+# ---- transporte incerto: mutação concorrente entre PUT aceito e releitura ----
+def run_uncertain_queue_operation(operation, concurrent_change):
+    global version
+    original = C.gh
+    calls = {"put": 0}
+    def interleaved(metodo, caminho, corpo=None):
+        if metodo == "GET":
+            return original(metodo, caminho, corpo)
+        if metodo == "PUT":
+            calls["put"] += 1
+            result = original(metodo, caminho, corpo)  # PUT foi aceito pelo Contents fake
+            concurrent_change()
+            raise TimeoutError("resposta perdida após gravação aceita")
+        raise AssertionError(metodo)
+    C.gh = interleaved
+    try:
+        try:
+            operation()
+            return "unexpected_success", calls["put"]
+        except RuntimeError as e:
+            return str(e), calls["put"]
+    finally:
+        C.gh = original
+
+C.fila_respostas_salvar([])
+def remove_after_add():
+    global version
+    with lock:
+        store[C.ARQ_FILA_RESPOSTAS] = "[]"
+        version += 1
+message, puts = run_uncertain_queue_operation(
+    lambda: C.fila_respostas_adicionar(601, "pendência sintética", "lost-add-601"),
+    remove_after_add)
+check("inclusão aceita e removida pelo concorrente não é recriada após timeout",
+      message == "fila_gravacao_ambigua" and puts == 1 and
+      all(i.get("marca") != "lost-add-601" for i in C.fila_respostas_carregar()))
+
+C.fila_respostas_salvar([])
+C.fila_respostas_adicionar(602, "pendência original", "lost-remove-602")
+def recreate_after_remove():
+    global version
+    with lock:
+        store[C.ARQ_FILA_RESPOSTAS] = json.dumps([{"numero":602,"texto":"novo trabalho","marca":"lost-remove-602","em":"depois"}])
+        version += 1
+message, puts = run_uncertain_queue_operation(
+    lambda: C.fila_respostas_remover(602, "lost-remove-602"), recreate_after_remove)
+check("remoção aceita não apaga recriação concorrente após timeout",
+      message == "fila_gravacao_ambigua" and puts == 1 and
+      C.fila_respostas_carregar()[0].get("texto") == "novo trabalho")
+
+C.fila_respostas_salvar([])
+original_gh = C.gh
+ambiguous_puts = {"n":0}
+def unreadable_after_accept(metodo, caminho, corpo=None):
+    if metodo == "PUT":
+        ambiguous_puts["n"] += 1
+        original_gh(metodo, caminho, corpo)
+        raise TimeoutError("resposta PUT perdida")
+    if metodo == "GET" and ambiguous_puts["n"]:
+        raise TimeoutError("releitura indisponível")
+    return original_gh(metodo, caminho, corpo)
+C.gh = unreadable_after_accept
+try:
+    try:
+        C.fila_respostas_adicionar(603, "ambígua", "unreadable-603")
+        unreadable_message = "unexpected_success"
+    except RuntimeError as e:
+        unreadable_message = str(e)
+finally:
+    C.gh = original_gh
+check("releitura indisponível após PUT não repete e retorna ambíguo",
+      unreadable_message == "fila_gravacao_ambigua" and ambiguous_puts["n"] == 1)
+
+C.fila_respostas_salvar([])
+original_gh = C.gh
+permanent_puts = {"n":0}
+def permanent_422(metodo, caminho, corpo=None):
+    if metodo == "PUT":
+        permanent_puts["n"] += 1
+        raise urllib.error.HTTPError("https://api.github.invalid/contents", 422, "validation failed", {}, None)
+    return original_gh(metodo, caminho, corpo)
+C.gh = permanent_422
+try:
+    try:
+        C.fila_respostas_adicionar(604, "erro permanente", "http-422-604")
+        permanent_message = "unexpected_success"
+    except urllib.error.HTTPError as e:
+        permanent_message = str(e)
+finally:
+    C.gh = original_gh
+check("HTTP 422 permanente propaga sem retry", "422" in permanent_message and permanent_puts["n"] == 1)
 
 print("\nTESTE FILA DE RESPOSTAS:", "TUDO OK ✓" if ok else "FALHOU ✗")
 sys.exit(0 if ok else 1)
