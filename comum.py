@@ -6368,24 +6368,35 @@ def fila_respostas_mutar(mutacao):
             gh("PUT", f"/repos/{REPO}/contents/{ARQ_FILA_RESPOSTAS}", payload)
             return True
         except Exception as erro:
-            # O PUT pode ter sido aceito antes da queda. Nunca alegar sucesso sem reler.
-            atuais_apos, _sha_apos = _fila_respostas_leitura_com_sha()
-            if atuais_apos == desejados:
-                return True
-            # Reaplicar apenas se houve conflito conhecido ou resposta de transporte incerta;
-            # como a mutação é por identidade, repeti-la não duplica a operação.
-            if tentativa == 2:
-                raise RuntimeError("fila_gravacao_nao_confirmada") from None
             conflito = isinstance(erro, RuntimeError) and "409" in str(erro)
+            erro_http = isinstance(erro, urllib.error.HTTPError)
             transporte_incerto = (
-                isinstance(erro, (TimeoutError, ConnectionError, OSError,
-                                  urllib.error.URLError, http.client.HTTPException))
+                (not erro_http and isinstance(erro, (TimeoutError, ConnectionError, OSError,
+                                                      urllib.error.URLError, http.client.HTTPException)))
                 or (isinstance(erro, RuntimeError) and "transporte indisponível" in str(erro))
             )
-            # Só rebaseia em conflito concorrente ou transporte incerto; falha de código,
-            # validação ou permissão não é um motivo para repetir PUT.
-            if not (conflito or transporte_incerto):
+            # Erros permanentes/inesperados não justificam uma repetição nem um GET extra.
+            if not conflito and not transporte_incerto:
                 raise
+            try:
+                atuais_apos, _sha_apos = _fila_respostas_leitura_com_sha()
+            except Exception as erro_leitura:
+                if transporte_incerto:
+                    raise RuntimeError("fila_gravacao_ambigua") from erro_leitura
+                # 409 comprova que este PUT condicional não foi aceito; sem GET, porém,
+                # não há snapshot seguro para rebasing.
+                raise RuntimeError("fila_rebase_indisponivel") from erro_leitura
+            if atuais_apos == desejados:
+                # O estado remoto satisfaz o pós-estado, não prova causalidade/exactly-once.
+                return True
+            if transporte_incerto:
+                # Outro worker pode ter removido uma inclusão ou recriado uma remoção
+                # após o nosso PUT aceito. Reaplicar mutação por identidade pode desfazer
+                # essa decisão concorrente; estado divergente significa ambiguidade, sem retry.
+                raise RuntimeError("fila_gravacao_ambigua") from erro
+            # Só o 409 conhecido permite rebasear: o PUT condicional não foi aplicado.
+            if tentativa == 2:
+                raise RuntimeError("fila_gravacao_nao_confirmada") from None
     return False
 
 
